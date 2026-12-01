@@ -6,6 +6,12 @@ import { Server } from 'socket.io';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
+import {
+    INITIAL_PODCAST_DATASET,
+    PodcastComment,
+    PodcastEpisode,
+    PodcastPlaylist,
+} from './src/data/podcastDataset';
 
 dotenv.config();
 
@@ -27,6 +33,8 @@ interface ChatMessage {
     id: string;
     channelId: string;
     senderId: string;
+    senderProfileId: string;
+    senderAvatarColor: string;
     username: string;
     text: string;
     type: 'broadcaster' | 'viewer' | 'system';
@@ -42,6 +50,8 @@ interface Poll {
 
 interface ChannelGuest {
     socketId: string;
+    profileId: string;
+    avatarColor: string;
     username: string;
     mode: 'video' | 'audio';
     muted: boolean;
@@ -53,7 +63,8 @@ interface BroadcastChannel {
     name: string;
     topic: string;
     hostName: string;
-    slotType: 'main' | 'standby' | 'custom';
+    hostProfileId: string | null;
+    slotType: 'main' | 'custom';
     broadcasterId: string | null;
     isLive: boolean;
     startTime: number | null;
@@ -69,17 +80,40 @@ interface BroadcastChannel {
     activePoll: Poll | null;
 }
 
+interface ProfileLinks {
+    website?: string;
+    twitter?: string;
+    youtube?: string;
+}
+
 interface UserAccount {
     id: string;
     email: string;
     passwordHash: string;
     salt: string;
     displayName: string;
+    tagline: string;
     bio: string;
     favoriteTopic: string;
     avatarColor: string;
+    links: ProfileLinks;
     profileCompleted: boolean;
     createdAt: string;
+}
+
+interface PublicUserProfile {
+    id: string;
+    displayName: string;
+    role: string;
+    isRegistered: boolean;
+    tagline: string;
+    bio: string;
+    favoriteTopic: string;
+    avatarColor: string;
+    links: ProfileLinks;
+    createdAt: string;
+    activeChannelId?: string;
+    activeChannelName?: string;
 }
 
 interface AuthSession {
@@ -90,10 +124,41 @@ interface AuthSession {
 
 const DATA_DIR = path.join(process.cwd(), '.data');
 const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
+const PODCASTS_FILE = path.join(DATA_DIR, 'podcasts.json');
+const PLAYLISTS_FILE = path.join(DATA_DIR, 'playlists.json');
 const usersByEmail = new Map<string, UserAccount>();
 const usersById = new Map<string, UserAccount>();
 const sessionsByToken = new Map<string, AuthSession>();
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function sanitizeHttpUrl(raw: unknown, handlePlatform?: 'twitter'): string | undefined {
+    const val = String(raw || '').trim();
+    if (!val) return undefined;
+    if (handlePlatform === 'twitter' && /^@[a-zA-Z0-9_]{1,20}$/.test(val)) {
+        return `https://x.com/${val.slice(1)}`;
+    }
+    try {
+        const parsed = new URL(val.startsWith('http://') || val.startsWith('https://') ? val : `https://${val}`);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.toString().slice(0, 240);
+        }
+    } catch {
+        return undefined;
+    }
+    return undefined;
+}
+
+function sanitizeProfileLinks(input: any): ProfileLinks {
+    if (!input || typeof input !== 'object') return {};
+    const links: ProfileLinks = {};
+    const website = sanitizeHttpUrl(input.website);
+    const twitter = sanitizeHttpUrl(input.twitter, 'twitter');
+    const youtube = sanitizeHttpUrl(input.youtube);
+    if (website) links.website = website;
+    if (twitter) links.twitter = twitter;
+    if (youtube) links.youtube = youtube;
+    return links;
+}
 
 function loadStoredUsers() {
     try {
@@ -103,8 +168,13 @@ function loadStoredUsers() {
         if (Array.isArray(parsed)) {
             parsed.forEach((u: UserAccount) => {
                 if (u && u.id && u.email && u.passwordHash && u.salt) {
-                    usersByEmail.set(u.email, u);
-                    usersById.set(u.id, u);
+                    const normalized: UserAccount = {
+                        ...u,
+                        tagline: String(u.tagline || 'Creator on Superstar Hub').slice(0, 90),
+                        links: sanitizeProfileLinks(u.links),
+                    };
+                    usersByEmail.set(normalized.email, normalized);
+                    usersById.set(normalized.id, normalized);
                 }
             });
         }
@@ -127,6 +197,81 @@ function persistUsers() {
 
 loadStoredUsers();
 
+function normalizePodcastEpisode(ep: any): PodcastEpisode {
+    const likedBy = Array.isArray(ep?.likedBy) ? ep.likedBy.map(String) : [];
+    const comments: PodcastComment[] = Array.isArray(ep?.comments)
+        ? ep.comments.map((c: any) => ({
+            id: String(c.id || `cmt-${Date.now()}`),
+            episodeId: String(c.episodeId || ep.id),
+            authorId: String(c.authorId || 'guest'),
+            authorName: String(c.authorName || 'Listener'),
+            authorAvatarColor: /^#[0-9a-fA-F]{6}$/.test(String(c.authorAvatarColor || '')) ? c.authorAvatarColor : '#6366f1',
+            text: String(c.text || '').slice(0, 400),
+            createdAt: String(c.createdAt || new Date().toISOString()),
+        }))
+        : [];
+    return {
+        ...ep,
+        likes: Math.max(Number(ep?.likes || 0), likedBy.length),
+        likedBy,
+        comments,
+    };
+}
+
+let podcastEpisodes: PodcastEpisode[] = INITIAL_PODCAST_DATASET.map(normalizePodcastEpisode);
+let podcastPlaylists: PodcastPlaylist[] = [];
+
+function loadStoredPodcasts() {
+    try {
+        if (!fs.existsSync(PODCASTS_FILE)) return;
+        const raw = fs.readFileSync(PODCASTS_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+            podcastEpisodes = parsed.map(normalizePodcastEpisode);
+        }
+    } catch (err) {
+        console.warn('Could not load stored podcasts:', err);
+    }
+}
+
+function persistPodcasts() {
+    try {
+        if (!fs.existsSync(DATA_DIR)) {
+            fs.mkdirSync(DATA_DIR, { recursive: true });
+        }
+        fs.writeFileSync(PODCASTS_FILE, JSON.stringify(podcastEpisodes, null, 2), 'utf8');
+    } catch (err) {
+        console.warn('Could not persist podcasts:', err);
+    }
+}
+
+function loadStoredPlaylists() {
+    try {
+        if (!fs.existsSync(PLAYLISTS_FILE)) return;
+        const raw = fs.readFileSync(PLAYLISTS_FILE, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+            podcastPlaylists = parsed.filter((pl: any) => pl && pl.id && pl.ownerId && pl.name);
+        }
+    } catch (err) {
+        console.warn('Could not load stored playlists:', err);
+    }
+}
+
+function persistPlaylists() {
+    try {
+        if (!fs.existsSync(DATA_DIR)) {
+            fs.mkdirSync(DATA_DIR, { recursive: true });
+        }
+        fs.writeFileSync(PLAYLISTS_FILE, JSON.stringify(podcastPlaylists, null, 2), 'utf8');
+    } catch (err) {
+        console.warn('Could not persist playlists:', err);
+    }
+}
+
+loadStoredPodcasts();
+loadStoredPlaylists();
+
 function hashPassword(password: string, existingSalt?: string) {
     const salt = existingSalt || crypto.randomBytes(16).toString('hex');
     const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -146,11 +291,35 @@ function serializeUserProfile(user: UserAccount) {
         id: user.id,
         email: user.email,
         displayName: user.displayName,
+        tagline: user.tagline || 'Creator on Superstar Hub',
         bio: user.bio,
         favoriteTopic: user.favoriteTopic,
         avatarColor: user.avatarColor,
+        links: user.links || {},
         profileCompleted: user.profileCompleted,
         createdAt: user.createdAt,
+    };
+}
+
+function serializePublicProfile(
+    user: UserAccount,
+    activeRole = 'creator',
+    activeChannelId?: string,
+    activeChannelName?: string
+): PublicUserProfile {
+    return {
+        id: user.id,
+        displayName: user.displayName || 'Creator',
+        role: activeRole,
+        isRegistered: true,
+        tagline: user.tagline || 'Creator on Superstar Hub',
+        bio: user.bio || 'Live creator and listener on Superstar Broadcast Hub.',
+        favoriteTopic: user.favoriteTopic || '#Podcasts',
+        avatarColor: user.avatarColor || '#6366f1',
+        links: user.links || {},
+        createdAt: user.createdAt,
+        activeChannelId,
+        activeChannelName,
     };
 }
 
@@ -202,14 +371,16 @@ function createChannelRecord(
     id: string,
     name: string,
     topic: string,
-    hostName = 'Open Stage',
-    slotType: 'main' | 'standby' | 'custom' = 'custom'
+    hostName = '',
+    slotType: 'main' | 'custom' = 'custom',
+    hostProfileId: string | null = null
 ): BroadcastChannel {
     return {
         id,
         name,
         topic,
         hostName,
+        hostProfileId,
         slotType,
         broadcasterId: null,
         isLive: false,
@@ -217,7 +388,7 @@ function createChannelRecord(
         scene: 'Video Channel: Main Cam',
         lowerThird: { enabled: false, text: `${name} — Live Broadcast` },
         audioChannels: { hostMic: 80, micMuted: false },
-        themeColor: '#fbbf24',
+        themeColor: '#f59e0b',
         viewerIds: new Set<string>(),
         guests: new Map<string, ChannelGuest>(),
         reactionCount: 0,
@@ -227,10 +398,8 @@ function createChannelRecord(
     };
 }
 
-// Configure default Viewer channels: 1 Main Video Channel + 2 Standby Channels (minimized when idle)
-channels.set('main-stage', createChannelRecord('main-stage', 'Main Video Channel', '#LiveMusic', 'Open Stage', 'main'));
-channels.set('standby-1', createChannelRecord('standby-1', 'Standby Channel 1', '#TechTalks', 'Standby Ready', 'standby'));
-channels.set('standby-2', createChannelRecord('standby-2', 'Standby Channel 2', '#Podcasts', 'Standby Ready', 'standby'));
+// Zero mock channels: 1 empty Main Channel until a broadcaster goes live or creates dynamic channels
+channels.set('main-stage', createChannelRecord('main-stage', 'Main Channel', 'General', '', 'main', null));
 
 interface TelemetrySample {
     timestamp: string;
@@ -251,6 +420,7 @@ function serializeChannel(ch: BroadcastChannel) {
         name: ch.name,
         topic: ch.topic,
         hostName: ch.hostName,
+        hostProfileId: ch.hostProfileId,
         slotType: ch.slotType,
         broadcasterId: ch.broadcasterId,
         isLive: ch.isLive,
@@ -271,17 +441,54 @@ function getAllSerializedChannels() {
     return Array.from(channels.values()).map(serializeChannel);
 }
 
+function buildSocketPublicProfile(sock: any): PublicUserProfile {
+    const chId = sock.data?.activeChannelId || 'main-stage';
+    const ch = channels.get(chId);
+    const registeredUser = sock.data?.userId ? usersById.get(sock.data.userId) : undefined;
+    if (registeredUser) {
+        return serializePublicProfile(registeredUser, sock.data?.role || 'viewer', chId, ch?.name || chId);
+    }
+    return {
+        id: sock.id,
+        displayName: sock.data?.username || 'Guest',
+        role: sock.data?.role || 'viewer',
+        isRegistered: false,
+        tagline: sock.data?.role === 'viewer' ? 'Live Stage Listener' : 'Connected Participant',
+        bio: `Active participant tuned into ${ch?.name || 'Main Channel'}.`,
+        favoriteTopic: ch?.topic || '#Podcasts',
+        avatarColor: sock.data?.avatarColor || '#64748b',
+        links: {},
+        createdAt: sock.data?.connectedAt || new Date().toISOString(),
+        activeChannelId: chId,
+        activeChannelName: ch?.name || chId,
+    };
+}
+
 function getChannelParticipants(channelId: string) {
-    const participants: { id: string; username: string; isHost: boolean; role: string }[] = [];
+    const participants: {
+        id: string;
+        profileId: string;
+        username: string;
+        isHost: boolean;
+        role: string;
+        avatarColor: string;
+        tagline: string;
+        isRegistered: boolean;
+    }[] = [];
     const ch = channels.get(channelId);
     if (!ch) return participants;
     for (const sock of io.sockets.sockets.values()) {
         if (sock.data?.activeChannelId === channelId || sock.data?.broadcasterChannelId === channelId) {
+            const prof = buildSocketPublicProfile(sock);
             participants.push({
                 id: sock.id,
-                username: sock.data.username || 'Guest',
+                profileId: prof.id,
+                username: prof.displayName,
                 isHost: ch.broadcasterId === sock.id,
                 role: sock.data.role || 'viewer',
+                avatarColor: prof.avatarColor,
+                tagline: prof.tagline,
+                isRegistered: prof.isRegistered,
             });
         }
     }
@@ -291,8 +498,12 @@ function getChannelParticipants(channelId: string) {
 function getConnectedUsersSnapshot() {
     const users: {
         id: string;
+        profileId: string;
         username: string;
         role: string;
+        avatarColor: string;
+        tagline: string;
+        isRegistered: boolean;
         activeChannelId: string;
         activeChannelName: string;
         broadcasterChannelId: string | null;
@@ -301,10 +512,15 @@ function getConnectedUsersSnapshot() {
     for (const sock of io.sockets.sockets.values()) {
         const chId = sock.data?.activeChannelId || 'main-stage';
         const ch = channels.get(chId);
+        const prof = buildSocketPublicProfile(sock);
         users.push({
             id: sock.id,
-            username: sock.data?.username || 'Guest',
+            profileId: prof.id,
+            username: prof.displayName,
             role: sock.data?.role || 'viewer',
+            avatarColor: prof.avatarColor,
+            tagline: prof.tagline,
+            isRegistered: prof.isRegistered,
             activeChannelId: chId,
             activeChannelName: ch?.name || chId,
             broadcasterChannelId: sock.data?.broadcasterChannelId || null,
@@ -454,9 +670,11 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
     const displayName = String(req.body?.displayName || '').trim().slice(0, 40);
+    const tagline = String(req.body?.tagline || '').trim().slice(0, 90);
     const bio = String(req.body?.bio || '').trim().slice(0, 160);
     const favoriteTopic = String(req.body?.favoriteTopic || '#LiveMusic').trim() || '#LiveMusic';
-    const avatarColor = String(req.body?.avatarColor || '#a855f7').trim();
+    const avatarColor = String(req.body?.avatarColor || '#6366f1').trim();
+    const links = sanitizeProfileLinks(req.body?.links);
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -478,9 +696,11 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
         passwordHash: hash,
         salt,
         displayName,
-        bio: bio || 'Creator on Superstar Hub',
+        tagline: tagline || 'Creator on Superstar Hub',
+        bio: bio || 'Creator and live audio host on Superstar Broadcast Hub.',
         favoriteTopic,
-        avatarColor: /^#[0-9a-fA-F]{6}$/.test(avatarColor) ? avatarColor : '#a855f7',
+        avatarColor: /^#[0-9a-fA-F]{6}$/.test(avatarColor) ? avatarColor : '#6366f1',
+        links,
         profileCompleted: displayName.length >= 2,
         createdAt: new Date().toISOString(),
     };
@@ -524,15 +744,20 @@ app.post('/api/auth/profile', (req: Request, res: Response) => {
         res.status(400).json({ error: 'Display name must be at least 2 characters.' });
         return;
     }
+    const tagline = String(req.body?.tagline ?? user.tagline ?? '').trim().slice(0, 90);
     const bio = String(req.body?.bio ?? user.bio).trim().slice(0, 160);
     const favoriteTopic = String(req.body?.favoriteTopic ?? user.favoriteTopic).trim() || '#LiveMusic';
     const avatarColor = String(req.body?.avatarColor ?? user.avatarColor).trim();
 
     user.displayName = displayName;
+    user.tagline = tagline || 'Creator on Superstar Hub';
     user.bio = bio || 'Creator on Superstar Hub';
     user.favoriteTopic = favoriteTopic;
     if (/^#[0-9a-fA-F]{6}$/.test(avatarColor)) {
         user.avatarColor = avatarColor;
+    }
+    if (req.body?.links && typeof req.body.links === 'object') {
+        user.links = sanitizeProfileLinks(req.body.links);
     }
     user.profileCompleted = true;
     persistUsers();
@@ -541,6 +766,7 @@ app.post('/api/auth/profile', (req: Request, res: Response) => {
         if (sock.data?.userId === user.id) {
             sock.data.profileCompleted = true;
             sock.data.username = user.displayName;
+            sock.data.avatarColor = user.avatarColor;
         }
     }
     broadcastPlatformUsers();
@@ -552,6 +778,62 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (token) sessionsByToken.delete(token);
     res.json({ success: true });
+});
+
+// Public user profile directory & lookup (never leaks email, passwordHash, salt, or tokens)
+app.get('/api/users/public', (_req: Request, res: Response) => {
+    const seen = new Set<string>();
+    const profiles: PublicUserProfile[] = [];
+
+    for (const sock of io.sockets.sockets.values()) {
+        const profile = buildSocketPublicProfile(sock);
+        if (!seen.has(profile.id)) {
+            seen.add(profile.id);
+            profiles.push(profile);
+        }
+    }
+
+    for (const user of usersById.values()) {
+        if (user.profileCompleted && !seen.has(user.id)) {
+            seen.add(user.id);
+            profiles.push(serializePublicProfile(user, 'creator'));
+        }
+    }
+
+    res.json({ profiles });
+});
+
+app.get('/api/users/:id/profile', (req: Request, res: Response) => {
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId) {
+        res.status(400).json({ error: 'Profile ID is required.' });
+        return;
+    }
+
+    const registered = usersById.get(targetId);
+    if (registered) {
+        let activeRole = 'creator';
+        let activeChannelId: string | undefined;
+        let activeChannelName: string | undefined;
+        for (const sock of io.sockets.sockets.values()) {
+            if (sock.data?.userId === registered.id) {
+                activeRole = sock.data.role || 'viewer';
+                activeChannelId = sock.data.activeChannelId;
+                activeChannelName = channels.get(activeChannelId || '')?.name;
+                break;
+            }
+        }
+        res.json({ profile: serializePublicProfile(registered, activeRole, activeChannelId, activeChannelName) });
+        return;
+    }
+
+    const sock = io.sockets.sockets.get(targetId);
+    if (sock) {
+        res.json({ profile: buildSocketPublicProfile(sock) });
+        return;
+    }
+
+    res.status(404).json({ error: 'User profile not found or user is offline.' });
 });
 
 // Recording Endpoint (Protected for logged-in creator profiles)
@@ -632,6 +914,303 @@ app.get('/api/analytics/platform-stats', requireCreatorProfile, (req, res) => {
     }
 });
 
+// --- PODCAST DATASET, COMMENTS, LIKES & SAVED PLAYLISTS API ROUTES ---
+function resolveActorIdentity(req: Request) {
+    const authUser = getAuthenticatedUserFromToken(extractBearerToken(req));
+    if (authUser) {
+        return {
+            id: authUser.id,
+            name: authUser.displayName || 'Creator',
+            avatarColor: authUser.avatarColor || '#6366f1',
+            isRegistered: true,
+        };
+    }
+    const rawClientId = String(req.headers['x-client-id'] || '').trim().slice(0, 64);
+    const safeClientId = /^[a-zA-Z0-9_-]{3,64}$/.test(rawClientId) ? rawClientId : 'anon_listener';
+    const rawClientName = String(req.headers['x-client-name'] || 'Guest Listener').trim().slice(0, 32) || 'Guest Listener';
+    return {
+        id: safeClientId,
+        name: rawClientName,
+        avatarColor: '#64748b',
+        isRegistered: false,
+    };
+}
+
+app.get('/api/podcasts', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const topicFilter = String(req.query?.topic || 'all').trim();
+    const playlistFilter = String(req.query?.playlist || 'all').trim();
+    const query = String(req.query?.q || '').trim().toLowerCase();
+    const sortBy = String(req.query?.sort || 'newest').trim();
+
+    let list = [...podcastEpisodes];
+    if (topicFilter && topicFilter !== 'all') {
+        list = list.filter(ep => ep.topic === topicFilter);
+    }
+    if (playlistFilter && playlistFilter !== 'all') {
+        const pl = podcastPlaylists.find(p => p.id === playlistFilter && p.ownerId === actor.id);
+        if (pl) {
+            const idSet = new Set(pl.episodeIds);
+            list = list.filter(ep => idSet.has(ep.id));
+        } else {
+            list = [];
+        }
+    }
+    if (query) {
+        list = list.filter(ep =>
+            ep.title.toLowerCase().includes(query) ||
+            ep.showName.toLowerCase().includes(query) ||
+            ep.host.toLowerCase().includes(query) ||
+            ep.guest.toLowerCase().includes(query) ||
+            ep.summary.toLowerCase().includes(query)
+        );
+    }
+    if (sortBy === 'plays') {
+        list.sort((a, b) => b.plays - a.plays);
+    } else if (sortBy === 'likes') {
+        list.sort((a, b) => (b.likes || 0) - (a.likes || 0));
+    } else if (sortBy === 'duration') {
+        list.sort((a, b) => b.durationSeconds - a.durationSeconds);
+    } else {
+        list.sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+    }
+
+    const totalPlays = podcastEpisodes.reduce((sum, ep) => sum + (ep.plays || 0), 0);
+    const totalLikes = podcastEpisodes.reduce((sum, ep) => sum + (ep.likes || 0), 0);
+    const totalDurationSeconds = podcastEpisodes.reduce((sum, ep) => sum + (ep.durationSeconds || 0), 0);
+    const uniqueShows = new Set(podcastEpisodes.map(ep => ep.showName)).size;
+
+    const actorPlaylists = podcastPlaylists.filter(pl => pl.ownerId === actor.id);
+    const episodesWithActorFlags = list.map(ep => ({
+        ...ep,
+        likedByMe: Array.isArray(ep.likedBy) ? ep.likedBy.includes(actor.id) : false,
+    }));
+
+    res.json({
+        episodes: episodesWithActorFlags,
+        playlists: actorPlaylists,
+        summary: {
+            totalEpisodes: podcastEpisodes.length,
+            uniqueShows,
+            totalPlays,
+            totalLikes,
+            totalHours: Number((totalDurationSeconds / 3600).toFixed(1)),
+        },
+    });
+});
+
+app.post('/api/podcasts/:id/play', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const ep = podcastEpisodes.find(item => item.id === id);
+    if (!ep) {
+        res.status(404).json({ error: 'Podcast episode not found.' });
+        return;
+    }
+    ep.plays += 1;
+    persistPodcasts();
+    io.emit('podcasts:updated', { episodeId: ep.id, plays: ep.plays, likes: ep.likes });
+    res.json({ episode: ep });
+});
+
+app.post('/api/podcasts/:id/like', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const id = String(req.params.id || '');
+    const ep = podcastEpisodes.find(item => item.id === id);
+    if (!ep) {
+        res.status(404).json({ error: 'Podcast episode not found.' });
+        return;
+    }
+    if (!Array.isArray(ep.likedBy)) ep.likedBy = [];
+    const existingIdx = ep.likedBy.indexOf(actor.id);
+    let liked = false;
+    if (existingIdx >= 0) {
+        ep.likedBy.splice(existingIdx, 1);
+        liked = false;
+    } else {
+        ep.likedBy.push(actor.id);
+        liked = true;
+    }
+    ep.likes = ep.likedBy.length;
+    persistPodcasts();
+    io.emit('podcasts:updated', { episodeId: ep.id, plays: ep.plays, likes: ep.likes });
+    res.json({ episode: { ...ep, likedByMe: liked }, liked });
+});
+
+app.get('/api/podcasts/:id/comments', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const ep = podcastEpisodes.find(item => item.id === id);
+    if (!ep) {
+        res.status(404).json({ error: 'Podcast episode not found.' });
+        return;
+    }
+    res.json({ comments: ep.comments || [] });
+});
+
+app.post('/api/podcasts/:id/comments', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const id = String(req.params.id || '');
+    const ep = podcastEpisodes.find(item => item.id === id);
+    if (!ep) {
+        res.status(404).json({ error: 'Podcast episode not found.' });
+        return;
+    }
+    const text = String(req.body?.text || '').trim().slice(0, 400);
+    if (!text) {
+        res.status(400).json({ error: 'Comment text cannot be empty.' });
+        return;
+    }
+    if (!Array.isArray(ep.comments)) ep.comments = [];
+    const comment: PodcastComment = {
+        id: `cmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        episodeId: ep.id,
+        authorId: actor.id,
+        authorName: actor.name,
+        authorAvatarColor: actor.avatarColor,
+        text,
+        createdAt: new Date().toISOString(),
+    };
+    ep.comments.unshift(comment);
+    if (ep.comments.length > 100) ep.comments = ep.comments.slice(0, 100);
+    persistPodcasts();
+    io.emit('podcasts:commented', { episodeId: ep.id, comment, comments: ep.comments });
+    io.emit('podcasts:updated', { episodeId: ep.id, plays: ep.plays, likes: ep.likes });
+    res.status(201).json({ comment, comments: ep.comments });
+});
+
+app.get('/api/playlists', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const playlists = podcastPlaylists.filter(pl => pl.ownerId === actor.id);
+    res.json({ playlists });
+});
+
+app.post('/api/playlists', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    if (name.length < 2) {
+        res.status(400).json({ error: 'Playlist name must be at least 2 characters.' });
+        return;
+    }
+    const initialEpisodeId = String(req.body?.episodeId || '').trim();
+    const episodeIds = initialEpisodeId && podcastEpisodes.some(e => e.id === initialEpisodeId)
+        ? [initialEpisodeId]
+        : [];
+    const playlist: PodcastPlaylist = {
+        id: `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        ownerId: actor.id,
+        ownerName: actor.name,
+        name,
+        episodeIds,
+        createdAt: new Date().toISOString(),
+    };
+    podcastPlaylists.unshift(playlist);
+    persistPlaylists();
+    io.emit('playlists:updated', { ownerId: actor.id });
+    res.status(201).json({ playlist });
+});
+
+app.post('/api/playlists/:id/episodes', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const plId = String(req.params.id || '');
+    const playlist = podcastPlaylists.find(p => p.id === plId);
+    if (!playlist) {
+        res.status(404).json({ error: 'Playlist not found.' });
+        return;
+    }
+    if (playlist.ownerId !== actor.id) {
+        res.status(403).json({ error: 'You do not have permission to edit this playlist.' });
+        return;
+    }
+    const episodeId = String(req.body?.episodeId || '').trim();
+    if (!podcastEpisodes.some(e => e.id === episodeId)) {
+        res.status(404).json({ error: 'Episode not found.' });
+        return;
+    }
+    const exists = playlist.episodeIds.includes(episodeId);
+    if (exists) {
+        playlist.episodeIds = playlist.episodeIds.filter(id => id !== episodeId);
+    } else {
+        playlist.episodeIds.push(episodeId);
+    }
+    persistPlaylists();
+    io.emit('playlists:updated', { ownerId: actor.id });
+    res.json({ playlist, saved: !exists });
+});
+
+app.delete('/api/playlists/:id', (req: Request, res: Response) => {
+    const actor = resolveActorIdentity(req);
+    const plId = String(req.params.id || '');
+    const idx = podcastPlaylists.findIndex(p => p.id === plId);
+    if (idx < 0) {
+        res.status(404).json({ error: 'Playlist not found.' });
+        return;
+    }
+    if (podcastPlaylists[idx].ownerId !== actor.id) {
+        res.status(403).json({ error: 'You do not have permission to delete this playlist.' });
+        return;
+    }
+    podcastPlaylists.splice(idx, 1);
+    persistPlaylists();
+    io.emit('playlists:updated', { ownerId: actor.id });
+    res.json({ success: true });
+});
+
+app.post('/api/podcasts', requireCreatorProfile, (req: Request, res: Response) => {
+    const title = String(req.body?.title || '').trim().slice(0, 120);
+    const showName = String(req.body?.showName || 'Creator Ledger').trim().slice(0, 60);
+    const guest = String(req.body?.guest || 'Live Studio Guest').trim().slice(0, 60);
+    const summary = String(req.body?.summary || '').trim().slice(0, 260);
+    const topicRaw = String(req.body?.topic || '#Podcasts').trim();
+    const validTopics = new Set(['#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming']);
+    const topic = (validTopics.has(topicRaw) ? topicRaw : '#Podcasts') as PodcastEpisode['topic'];
+    const durationSecondsInput = Number(req.body?.durationSeconds);
+    const durationMinutes = Number.isFinite(durationSecondsInput) && durationSecondsInput > 0
+        ? Math.min(240, Math.max(1, Math.round(durationSecondsInput / 60)))
+        : Math.min(240, Math.max(1, Number(req.body?.durationMinutes) || 25));
+
+    if (title.length < 3) {
+        res.status(400).json({ error: 'Episode title must be at least 3 characters.' });
+        return;
+    }
+
+    const authUser = (req as any).authUser as UserAccount;
+    const coverByTopic: Record<string, string> = {
+        '#TechTalks': '/images/podcast_tech_studio_1796120450709.jpg',
+        '#LiveMusic': '/images/podcast_music_vinyl_1796120449076.jpg',
+        '#Podcasts': '/images/podcast_founders_desk_1796120451161.jpg',
+        '#Gaming': '/images/podcast_tech_studio_1796120450709.jpg',
+    };
+
+    const nextNumber = podcastEpisodes.reduce((max, ep) => Math.max(max, ep.episodeNumber || 0), 100) + 1;
+    const newEpisode: PodcastEpisode = {
+        id: `pod-${Date.now().toString(36)}`,
+        episodeNumber: nextNumber,
+        showName: showName || 'Creator Studio',
+        title,
+        host: authUser.displayName || 'Creator',
+        guest: guest || 'Solo Host',
+        topic,
+        publishedAt: new Date().toISOString().split('T')[0],
+        durationSeconds: Math.round(durationMinutes * 60),
+        plays: 1,
+        likes: 0,
+        likedBy: [],
+        comments: [],
+        coverUrl: coverByTopic[topic] || '/images/podcast_founders_desk_1796120451161.jpg',
+        summary: summary || `Recorded live on Superstar Broadcast Hub by ${authUser.displayName}.`,
+        chapters: [
+            { timeSec: 0, label: 'Opening & Channel Check' },
+            { timeSec: Math.round(durationMinutes * 20), label: 'Main Discussion' },
+            { timeSec: Math.round(durationMinutes * 45), label: 'Closing Takeaways' },
+        ],
+        transcriptExcerpt: `${authUser.displayName}: Welcome to ${title} — recorded live on Superstar Broadcast Hub.`,
+    };
+
+    podcastEpisodes.unshift(newEpisode);
+    persistPodcasts();
+    io.emit('podcasts:added', newEpisode);
+    res.status(201).json({ episode: { ...newEpisode, likedByMe: false } });
+});
+
 // --- SOCKET.IO HANDLERS ---
 io.on('connection', (socket) => {
     userCounter++;
@@ -656,6 +1235,7 @@ io.on('connection', (socket) => {
         username,
         role: 'viewer',
         userId: null as string | null,
+        avatarColor: '#64748b',
         authenticated: false,
         profileCompleted: false,
         activeChannelId: defaultChannelId,
@@ -673,8 +1253,12 @@ io.on('connection', (socket) => {
         if (ch && ch.broadcasterId === socket.id) {
             ch.isLive = false;
             ch.broadcasterId = null;
+            ch.hostProfileId = null;
             ch.startTime = null;
             ch.activePoll = null;
+            if (ch.slotType === 'main') {
+                ch.hostName = '';
+            }
             socket.data.broadcasterChannelId = null;
             io.emit('channel:updated', serializeChannel(ch));
             io.to(`channel:${ch.id}`).emit('pollClosed', { channelId: ch.id });
@@ -730,12 +1314,14 @@ io.on('connection', (socket) => {
             socket.data.authenticated = false;
             socket.data.profileCompleted = false;
             socket.data.userId = null;
+            socket.data.avatarColor = '#64748b';
             socket.emit('auth:verified', { authenticated: false, profileCompleted: false, user: null });
             return;
         }
         socket.data.userId = user.id;
         socket.data.authenticated = true;
         socket.data.profileCompleted = user.profileCompleted;
+        socket.data.avatarColor = user.avatarColor || '#6366f1';
         if (user.displayName) {
             socket.data.username = user.displayName;
         }
@@ -756,6 +1342,7 @@ io.on('connection', (socket) => {
         socket.data.userId = null;
         socket.data.authenticated = false;
         socket.data.profileCompleted = false;
+        socket.data.avatarColor = '#64748b';
         socket.data.role = 'viewer';
         socket.data.username = `Guest_${userCounter}`;
         if (socket.data.activeChannelId) emitChannelPresence(socket.data.activeChannelId);
@@ -785,12 +1372,52 @@ io.on('connection', (socket) => {
             cleanName,
             (topic || '#LiveMusic').trim() || '#LiveMusic',
             (hostName || socket.data.username).trim(),
-            'custom'
+            'custom',
+            socket.data.userId || socket.id
         );
         channels.set(id, ch);
         broadcastChannelsSync();
         joinChannelRoom(id);
         socket.emit('channel:created', serializeChannel(ch));
+    }));
+
+    socket.on('channel:delete', safeHandler(async ({ channelId }: { channelId: string }) => {
+        if (!hasCreatorProfile()) {
+            socket.emit('auth:required', { message: 'Please log in and complete your profile to manage channels.' });
+            return;
+        }
+        if (!channelId || channelId === 'main-stage' || !channels.has(channelId)) {
+            socket.emit('serverError', { message: 'Cannot delete the Main Channel.' });
+            return;
+        }
+        const ch = channels.get(channelId)!;
+        if (ch.isLive && ch.broadcasterId && ch.broadcasterId !== socket.id) {
+            socket.emit('serverError', { message: 'Cannot delete a channel currently broadcasting another host.' });
+            return;
+        }
+        for (const sock of io.sockets.sockets.values()) {
+            if (sock.data?.activeChannelId === channelId) {
+                sock.leave(`channel:${channelId}`);
+                sock.data.activeChannelId = defaultChannelId;
+                sock.join(`channel:${defaultChannelId}`);
+                const mainCh = channels.get(defaultChannelId)!;
+                if (mainCh.broadcasterId !== sock.id) mainCh.viewerIds.add(sock.id);
+                sock.emit('channel:joined', {
+                    channel: serializeChannel(mainCh),
+                    chatHistory: mainCh.chatHistory,
+                    participants: getChannelParticipants(defaultChannelId),
+                });
+            }
+            if (sock.data?.broadcasterChannelId === channelId) {
+                sock.data.broadcasterChannelId = null;
+            }
+        }
+        channels.delete(channelId);
+        broadcastChannelsSync();
+        io.emit('channel:deleted', { channelId });
+        emitChannelPresence(defaultChannelId);
+        broadcastPlatformUsers();
+        broadcastAnalyticsUpdate();
     }));
 
     socket.on('set-role', safeHandler(async ({ role }: { role: string }) => {
@@ -856,7 +1483,9 @@ io.on('connection', (socket) => {
                 requestedChannelId,
                 payload?.channelName || 'Live Stage',
                 payload?.topic || '#LiveMusic',
-                payload?.hostName || socket.data.username
+                payload?.hostName || socket.data.username,
+                'custom',
+                socket.data.userId || socket.id
             );
             channels.set(requestedChannelId, ch);
         }
@@ -872,14 +1501,17 @@ io.on('connection', (socket) => {
             if (oldCh && oldCh.broadcasterId === socket.id) {
                 oldCh.isLive = false;
                 oldCh.broadcasterId = null;
+                oldCh.hostProfileId = null;
                 oldCh.startTime = null;
+                if (oldCh.slotType === 'main') oldCh.hostName = '';
                 io.emit('channel:updated', serializeChannel(oldCh));
             }
         }
 
         if (payload?.channelName) ch.name = String(payload.channelName).trim().slice(0, 60) || ch.name;
         if (payload?.topic) ch.topic = String(payload.topic).trim() || ch.topic;
-        if (payload?.hostName) ch.hostName = String(payload.hostName).trim().slice(0, 40) || ch.hostName;
+        ch.hostName = String(payload?.hostName || socket.data.username || 'Host').trim().slice(0, 40);
+        ch.hostProfileId = socket.data.userId || socket.id;
         if (payload?.scene) ch.scene = String(payload.scene);
 
         ch.isLive = true;
@@ -893,8 +1525,10 @@ io.on('connection', (socket) => {
             id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             channelId: ch.id,
             senderId: 'system',
+            senderProfileId: 'system',
+            senderAvatarColor: '#6366f1',
             username: 'SYSTEM',
-            text: `🚀 ${ch.hostName} is now LIVE on ${ch.name}!`,
+            text: `${ch.hostName} is now live on ${ch.name}.`,
             type: 'system',
             timestamp: new Date().toISOString(),
         };
@@ -920,7 +1554,7 @@ io.on('connection', (socket) => {
                 const durationSeconds = Math.floor((Date.now() - ch.startTime) / 1000);
                 sessions.unshift({
                     id: 's' + Date.now(),
-                    title: `${ch.name} (${ch.hostName})`,
+                    title: `${ch.name} (${ch.hostName || socket.data.username})`,
                     date: new Date().toISOString().split('T')[0],
                     duration: durationSeconds < 60 ? durationSeconds + 's' : Math.floor(durationSeconds/60) + 'm ' + (durationSeconds%60) + 's',
                     peak_viewers: Math.max(ch.viewerIds.size, 1),
@@ -931,14 +1565,20 @@ io.on('connection', (socket) => {
             }
             ch.isLive = false;
             ch.broadcasterId = null;
+            ch.hostProfileId = null;
             ch.startTime = null;
             ch.activePoll = null;
+            if (ch.slotType === 'main') {
+                ch.hostName = '';
+            }
             socket.data.broadcasterChannelId = null;
 
             const sysMsg: ChatMessage = {
                 id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 channelId: ch.id,
                 senderId: 'system',
+                senderProfileId: 'system',
+                senderAvatarColor: '#6366f1',
                 username: 'SYSTEM',
                 text: `The live stream on ${ch.name} has ended.`,
                 type: 'system',
@@ -991,6 +1631,44 @@ io.on('connection', (socket) => {
         io.emit('channel:updated', serializeChannel(ch));
     }));
 
+    socket.on('channel:cue-podcast', safeHandler(async ({ channelId, episodeId }: { channelId?: string; episodeId: string }) => {
+        if (!hasCreatorProfile()) {
+            socket.emit('auth:required', { requestedRole: 'broadcaster', message: 'Log in and create a profile to cue podcast episodes onto a broadcast channel.' });
+            return;
+        }
+        const ep = podcastEpisodes.find(item => item.id === episodeId);
+        if (!ep) return;
+        const chId = channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
+        const ch = channels.get(chId);
+        if (!ch) return;
+        if (ch.broadcasterId && ch.broadcasterId !== socket.id) return;
+
+        ch.topic = ep.topic;
+        ch.scene = `Audio Channel: ${ep.showName} #${ep.episodeNumber}`;
+        ch.lowerThird = {
+            enabled: true,
+            text: `Podcast Replay: ${ep.title} (${ep.host})`,
+        };
+
+        const sysMsg: ChatMessage = {
+            id: `podcue-${Date.now()}`,
+            channelId: ch.id,
+            senderId: 'system',
+            senderProfileId: 'system',
+            senderAvatarColor: '#6366f1',
+            username: 'SYSTEM',
+            text: `Audio Channel cued: "${ep.title}" (${ep.showName} #${ep.episodeNumber}).`,
+            type: 'system',
+            timestamp: new Date().toISOString(),
+        };
+        ch.chatHistory.push(sysMsg);
+        if (ch.chatHistory.length > 50) ch.chatHistory.shift();
+
+        broadcastChannelsSync();
+        io.emit('channel:updated', serializeChannel(ch));
+        io.to(`channel:${ch.id}`).emit('newMessage', sysMsg);
+    }));
+
     // Viewer Events (WebRTC media subscription for stage or multiview grid)
     socket.on('watch-stream', safeHandler(async ({ broadcasterId, channelId }: { broadcasterId?: string; channelId?: string }) => {
         const targetChannel = channelId ? channels.get(channelId) : Array.from(channels.values()).find(c => c.broadcasterId === broadcasterId);
@@ -1023,6 +1701,8 @@ io.on('connection', (socket) => {
         const cleanMode: 'video' | 'audio' = mode === 'video' ? 'video' : 'audio';
         const guestRecord: ChannelGuest = {
             socketId: socket.id,
+            profileId: socket.data.userId || socket.id,
+            avatarColor: socket.data.avatarColor || '#64748b',
             username: socket.data.username || 'Guest',
             mode: cleanMode,
             muted: false,
@@ -1034,8 +1714,10 @@ io.on('connection', (socket) => {
             id: `guest-join-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             channelId: ch.id,
             senderId: 'system',
+            senderProfileId: 'system',
+            senderAvatarColor: '#6366f1',
             username: 'SYSTEM',
-            text: `🎙️ ${guestRecord.username} joined ${ch.name} as a Guest (${cleanMode === 'video' ? 'Video + Audio' : 'Audio Only'}).`,
+            text: `${guestRecord.username} joined ${ch.name} as a Guest (${cleanMode === 'video' ? 'Video + Audio' : 'Audio Only'}).`,
             type: 'system',
             timestamp: new Date().toISOString(),
         };
@@ -1111,20 +1793,23 @@ io.on('connection', (socket) => {
         if (!ch) return;
 
         const isBroadcaster = senderRole === 'broadcaster' || ch.broadcasterId === socket.id;
-        const authorName = isBroadcaster ? `${ch.hostName} (Host ✨)` : socket.data.username;
+        const hostLabel = ch.hostName || socket.data.username || 'Host';
+        const authorName = isBroadcaster ? `${hostLabel} (Host)` : socket.data.username;
         const type: 'broadcaster' | 'viewer' = isBroadcaster ? 'broadcaster' : 'viewer';
-        
+
         const messageData: ChatMessage = {
             id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             channelId: ch.id,
             senderId: socket.id,
+            senderProfileId: socket.data.userId || socket.id,
+            senderAvatarColor: socket.data.avatarColor || '#64748b',
             username: authorName,
             text: cleanText,
             type,
             timestamp: new Date().toISOString(),
             replyTo: replyTo || null,
         };
-        
+
         ch.chatHistory.push(messageData);
         if (ch.chatHistory.length > 50) ch.chatHistory.shift();
 
@@ -1198,8 +1883,10 @@ io.on('connection', (socket) => {
                 id: `poll-${Date.now()}`,
                 channelId: ch.id,
                 senderId: 'system',
+                senderProfileId: 'system',
+                senderAvatarColor: '#6366f1',
                 username: 'SYSTEM',
-                text: `🗳️ A new poll has been started: "${question}"`,
+                text: `New poll started: "${question}"`,
                 type: 'system',
                 timestamp: new Date().toISOString(),
             };
@@ -1233,6 +1920,8 @@ io.on('connection', (socket) => {
                 id: `poll-end-${Date.now()}`,
                 channelId: ch.id,
                 senderId: 'system',
+                senderProfileId: 'system',
+                senderAvatarColor: '#6366f1',
                 username: 'SYSTEM',
                 text: 'The poll has been closed.',
                 type: 'system',
@@ -1263,8 +1952,10 @@ io.on('connection', (socket) => {
                 id: `admin-${Date.now()}`,
                 channelId: activeChId,
                 senderId: 'system',
+                senderProfileId: 'system',
+                senderAvatarColor: '#6366f1',
                 username: 'SYSTEM',
-                text: `🛡️ ${targetName} was removed from the platform by an admin.`,
+                text: `${targetName} was removed from the platform by an admin.`,
                 type: 'system',
                 timestamp: new Date().toISOString()
             });
@@ -1278,8 +1969,10 @@ io.on('connection', (socket) => {
                 id: `admin-${Date.now()}`,
                 channelId: activeChId,
                 senderId: 'system',
+                senderProfileId: 'system',
+                senderAvatarColor: '#6366f1',
                 username: 'SYSTEM',
-                text: `⭐ ${targetName} was promoted to Broadcaster tier.`,
+                text: `${targetName} was promoted to Broadcaster tier.`,
                 type: 'system',
                 timestamp: new Date().toISOString()
             });
@@ -1316,7 +2009,7 @@ io.on('connection', (socket) => {
                     const durationSeconds = Math.floor((Date.now() - ch.startTime) / 1000);
                     sessions.unshift({
                         id: 's' + Date.now(),
-                        title: `${ch.name} (${ch.hostName})`,
+                        title: `${ch.name} (${ch.hostName || socket.data.username})`,
                         date: new Date().toISOString().split('T')[0],
                         duration: durationSeconds < 60 ? durationSeconds + 's' : Math.floor(durationSeconds/60) + 'm ' + (durationSeconds%60) + 's',
                         peak_viewers: Math.max(ch.viewerIds.size, 1),
@@ -1327,13 +2020,19 @@ io.on('connection', (socket) => {
                 }
                 ch.isLive = false;
                 ch.broadcasterId = null;
+                ch.hostProfileId = null;
                 ch.startTime = null;
                 ch.activePoll = null;
+                if (ch.slotType === 'main') {
+                    ch.hostName = '';
+                }
 
                 const sysMsg: ChatMessage = {
                     id: `sys-${Date.now()}`,
                     channelId: ch.id,
                     senderId: 'system',
+                    senderProfileId: 'system',
+                    senderAvatarColor: '#6366f1',
                     username: 'SYSTEM',
                     text: `The broadcaster disconnected. ${ch.name} stream has ended.`,
                     type: 'system',

@@ -1,0 +1,681 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  BarChart2,
+  Circle,
+  Copy,
+  Headphones,
+  Mic,
+  MicOff,
+  MonitorUp,
+  Plus,
+  Radio,
+  Send,
+  Square,
+  Trash2,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import { useStudio } from '../context/StudioContext';
+import { copyTextSafe, formatClockTime, formatDuration, getInitials } from '../utils/format';
+
+const TOPIC_OPTIONS = ['#LiveMusic', '#TechTalks', '#Podcasts', '#Gaming', 'General'];
+const SCENE_PRESETS = [
+  'Video Channel: Main Cam',
+  'Video Channel: Screen + Picture-in-Picture',
+  'Audio Channel: Podcast Studio',
+];
+
+export const BroadcasterStudio: React.FC = () => {
+  const {
+    authUser,
+    authToken,
+    channels,
+    activeChannel,
+    activeChannelId,
+    joinChannel,
+    createDynamicChannel,
+    deleteDynamicChannel,
+    localBroadcasterStream,
+    isBroadcasting,
+    broadcasterMicMuted,
+    broadcasterScreenSharing,
+    isRecording,
+    startLiveBroadcast,
+    stopLiveBroadcast,
+    toggleBroadcasterMic,
+    toggleScreenShare,
+    toggleRecording,
+    updateChannelSettings,
+    messages,
+    sendChatMessage,
+    createPoll,
+    closePoll,
+    removeGuestAsHost,
+    connectedUsers,
+    openUserProfile,
+    episodes,
+    cuePodcastToChannel,
+    notify,
+  } = useStudio();
+
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const [channelName, setChannelName] = useState(activeChannel?.name || 'Main Channel');
+  const [channelTopic, setChannelTopic] = useState(activeChannel?.topic || '#LiveMusic');
+  const [hostName, setHostName] = useState(authUser?.displayName || activeChannel?.hostName || '');
+  const [lowerThirdEnabled, setLowerThirdEnabled] = useState(Boolean(activeChannel?.lowerThird?.enabled));
+  const [lowerThirdText, setLowerThirdText] = useState(activeChannel?.lowerThird?.text || '');
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  // Dynamic channel creation form
+  const [newChannelName, setNewChannelName] = useState('');
+  const [newChannelTopic, setNewChannelTopic] = useState('#Podcasts');
+
+  // Poll form
+  const [pollQuestion, setPollQuestion] = useState('');
+  const [pollOptionsText, setPollOptionsText] = useState('Option A, Option B');
+
+  // Chat
+  const [chatInput, setChatInput] = useState('');
+
+  // Multi-stream RTMP verifier
+  const [ytUrl, setYtUrl] = useState('rtmp://a.rtmp.youtube.com/live2');
+  const [ytKey, setYtKey] = useState('');
+  const [rtmpStatus, setRtmpStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = localBroadcasterStream || null;
+    }
+  }, [localBroadcasterStream]);
+
+  useEffect(() => {
+    if (activeChannel) {
+      setChannelName(activeChannel.name);
+      setChannelTopic(activeChannel.topic);
+      setHostName(activeChannel.hostName || authUser?.displayName || '');
+      setLowerThirdEnabled(Boolean(activeChannel.lowerThird?.enabled));
+      setLowerThirdText(activeChannel.lowerThird?.text || '');
+    }
+  }, [activeChannel, authUser?.displayName]);
+
+  useEffect(() => {
+    if (!isBroadcasting || !activeChannel?.startTime) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - (activeChannel.startTime || Date.now())) / 1000)));
+    };
+    tick();
+    const t = window.setInterval(tick, 1000);
+    return () => window.clearInterval(t);
+  }, [isBroadcasting, activeChannel?.startTime]);
+
+  const handleStartOrStop = async () => {
+    if (isBroadcasting) {
+      stopLiveBroadcast();
+    } else {
+      await startLiveBroadcast(
+        activeChannelId,
+        channelName,
+        channelTopic,
+        hostName || authUser?.displayName || 'Creator'
+      );
+    }
+  };
+
+  const handleSaveChannelMeta = (e: React.FormEvent) => {
+    e.preventDefault();
+    updateChannelSettings(activeChannelId, {
+      name: channelName,
+      topic: channelTopic,
+      hostName: hostName || authUser?.displayName,
+      lowerThird: { enabled: lowerThirdEnabled, text: lowerThirdText },
+    });
+    notify('Channel settings synced.', 'success');
+  };
+
+  const handleCreateChannel = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newChannelName.trim()) return;
+    createDynamicChannel(newChannelName.trim(), newChannelTopic);
+    setNewChannelName('');
+  };
+
+  const handleCreatePoll = (e: React.FormEvent) => {
+    e.preventDefault();
+    const opts = pollOptionsText
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (!pollQuestion.trim() || opts.length < 2) {
+      notify('Enter a poll question and at least 2 comma-separated options.', 'error');
+      return;
+    }
+    createPoll(pollQuestion.trim(), opts);
+    setPollQuestion('');
+  };
+
+  const handleVerifyRtmp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    try {
+      const res = await fetch('/api/multistream/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          destinations: [{ platform: 'YouTube Live', url: ytUrl, key: ytKey }],
+        }),
+      });
+      const data = await res.json();
+      setRtmpStatus(data.success ? 'RTMP Endpoint Verified Ready' : 'Invalid RTMP URL or Stream Key');
+    } catch {
+      setRtmpStatus('Verification failed');
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Studio Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="font-heading text-xl font-bold text-white">Broadcaster Studio</h1>
+          <p className="text-xs text-slate-400">
+            Configure your Video & Audio channels, launch dynamic rooms, manage co-hosts, and broadcast live.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              copyTextSafe(`${window.location.origin}/?channel=${encodeURIComponent(activeChannelId)}`).then(
+                ok => ok && notify('Stage URL copied.', 'success')
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs text-slate-300 hover:text-white"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Copy Stage URL
+          </button>
+          <button
+            type="button"
+            onClick={handleStartOrStop}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white transition ${
+              isBroadcasting ? 'bg-red-600 hover:bg-red-500' : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
+          >
+            {isBroadcasting ? <Square className="h-3.5 w-3.5" /> : <Radio className="h-3.5 w-3.5" />}
+            {isBroadcasting ? 'End Broadcast' : 'Go Live Now'}
+          </button>
+        </div>
+      </div>
+
+      {/* Strict 2-Column Production Layout */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Left 8 Columns: Preview Monitor + Stream Controls + Dynamic Channels + Community Roster */}
+        <div className="xl:col-span-8 space-y-5">
+          {/* Local Camera / Canvas Monitor */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#080B12] overflow-hidden">
+            <div className="relative aspect-video w-full flex items-center justify-center">
+              {localBroadcasterStream ? (
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="text-center px-6">
+                  <Video className="h-8 w-8 text-slate-600 mx-auto mb-2" />
+                  <p className="text-sm font-semibold text-slate-200">Studio Monitor Offline</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Click “Go Live Now” to capture camera/microphone or fallback Studio Canvas.
+                  </p>
+                </div>
+              )}
+
+              {/* Live Stats Overlay */}
+              {isBroadcasting && (
+                <div className="absolute top-3 left-3 flex items-center gap-3 rounded-lg border border-white/15 bg-black/75 px-3 py-1.5 font-mono text-xs text-slate-100 backdrop-blur-md tabular-nums">
+                  <span className="inline-flex items-center gap-1.5 text-red-400 font-bold">
+                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+                    ON AIR
+                  </span>
+                  <span>{formatDuration(elapsedSec)}</span>
+                  <span>{activeChannel?.viewerCount || 0} viewers</span>
+                  <span>{activeChannel?.reactionCount || 0} reactions</span>
+                </div>
+              )}
+            </div>
+
+            {/* Hardware Controls Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#111827] px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!isBroadcasting}
+                  onClick={toggleBroadcasterMic}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-200 disabled:opacity-40"
+                >
+                  {broadcasterMicMuted ? (
+                    <MicOff className="h-3.5 w-3.5 text-red-400" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5 text-emerald-400" />
+                  )}
+                  {broadcasterMicMuted ? 'Mic Muted' : 'Mic Active'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!isBroadcasting}
+                  onClick={toggleScreenShare}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${
+                    broadcasterScreenSharing
+                      ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200'
+                  }`}
+                >
+                  <MonitorUp className="h-3.5 w-3.5" />
+                  {broadcasterScreenSharing ? 'Stop Screen Share' : 'Share Screen'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!isBroadcasting}
+                  onClick={toggleRecording}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${
+                    isRecording
+                      ? 'border-red-500/50 bg-red-500/15 text-red-300'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200'
+                  }`}
+                >
+                  <Circle className={`h-3 w-3 ${isRecording ? 'fill-red-400 text-red-400' : ''}`} />
+                  {isRecording ? 'Recording Active' : 'Record'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={activeChannel?.scene || SCENE_PRESETS[0]}
+                  onChange={e => updateChannelSettings(activeChannelId, { scene: e.target.value })}
+                  className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+                >
+                  {SCENE_PRESETS.map(sc => (
+                    <option key={sc} value={sc}>
+                      {sc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Channel Metadata & Lower Third Editor */}
+          <form
+            onSubmit={handleSaveChannelMeta}
+            className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3.5"
+          >
+            <h2 className="font-heading text-sm font-bold text-white">Active Channel Configuration</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Channel Name</label>
+                <input
+                  type="text"
+                  value={channelName}
+                  onChange={e => setChannelName(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Host Name</label>
+                <input
+                  type="text"
+                  value={hostName}
+                  onChange={e => setHostName(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Topic</label>
+                <select
+                  value={channelTopic}
+                  onChange={e => setChannelTopic(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                >
+                  {TOPIC_OPTIONS.map(t => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={lowerThirdEnabled}
+                  onChange={e => setLowerThirdEnabled(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                Show Lower-Third Banner
+              </label>
+              <input
+                type="text"
+                value={lowerThirdText}
+                onChange={e => setLowerThirdText(e.target.value)}
+                placeholder="Live Q&A — Drop your questions in chat"
+                className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 shrink-0"
+              >
+                Sync Settings
+              </button>
+            </div>
+          </form>
+
+          {/* Dynamic Channel Manager + Community Users */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Dynamic Channels */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3">
+              <h3 className="font-heading text-sm font-bold text-white">Dynamic Channels</h3>
+              <form onSubmit={handleCreateChannel} className="flex gap-2">
+                <input
+                  type="text"
+                  value={newChannelName}
+                  onChange={e => setNewChannelName(e.target.value)}
+                  placeholder="New channel name..."
+                  className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+                <select
+                  value={newChannelTopic}
+                  onChange={e => setNewChannelTopic(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#0B0F17] px-2 py-1.5 text-xs text-slate-200"
+                >
+                  {TOPIC_OPTIONS.map(t => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  aria-label="Create channel"
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create
+                </button>
+              </form>
+
+              <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                {channels.map(ch => (
+                  <div
+                    key={ch.id}
+                    className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-xs ${
+                      ch.id === activeChannelId
+                        ? 'border-indigo-400/40 bg-indigo-500/15 text-white'
+                        : 'border-white/[0.06] bg-[#0B0F17] text-slate-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => joinChannel(ch.id)}
+                      className="flex-1 text-left truncate pr-2 font-medium"
+                    >
+                      {ch.name} <span className="text-slate-500">· {ch.topic}</span>
+                    </button>
+                    {ch.id !== 'main-stage' && (
+                      <button
+                        type="button"
+                        onClick={() => deleteDynamicChannel(ch.id)}
+                        aria-label={`Delete ${ch.name}`}
+                        className="text-slate-500 hover:text-red-400 p-1"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Connected Users Directory (Clickable Profiles) + Live Guests */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-heading text-sm font-bold text-white flex items-center gap-1.5">
+                  <Users className="h-4 w-4 text-indigo-400" />
+                  Connected Community ({connectedUsers.length})
+                </h3>
+              </div>
+
+              <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                {connectedUsers.map(u => (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() =>
+                      openUserProfile(u.profileId, {
+                        displayName: u.username,
+                        role: u.role,
+                        avatarColor: u.avatarColor,
+                        tagline: u.tagline,
+                        isRegistered: u.isRegistered,
+                        activeChannelId: u.activeChannelId,
+                        activeChannelName: u.activeChannelName,
+                      })
+                    }
+                    className="flex w-full items-center justify-between rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-2 text-left text-xs hover:border-indigo-400/40"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[10px] font-bold text-white"
+                        style={{ backgroundColor: u.avatarColor || '#6366f1' }}
+                      >
+                        {getInitials(u.username)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-slate-200">{u.username}</div>
+                        <div className="truncate text-[10px] text-slate-500">{u.activeChannelName}</div>
+                      </div>
+                    </div>
+                    <span className="text-[10px] capitalize text-indigo-300 shrink-0">{u.role}</span>
+                  </button>
+                ))}
+              </div>
+
+              {activeChannel && activeChannel.guests.length > 0 && (
+                <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                  <div className="text-[11px] font-semibold text-amber-300">Active Stage Guests</div>
+                  {activeChannel.guests.map(g => (
+                    <div
+                      key={g.socketId}
+                      className="flex items-center justify-between rounded bg-[#0B0F17] px-2.5 py-1.5 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openUserProfile(g.profileId, { displayName: g.username, avatarColor: g.avatarColor })}
+                        className="text-slate-200 hover:underline truncate"
+                      >
+                        {g.username} ({g.mode})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeGuestAsHost(g.socketId)}
+                        aria-label={`Remove guest ${g.username}`}
+                        className="text-slate-400 hover:text-red-400"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right 4 Columns: Audio Channel Cue, Polls, Live Chat & Multi-Stream RTMP */}
+        <div className="xl:col-span-4 space-y-4">
+          {/* Audio Channel Podcast Cue */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-2.5">
+            <h3 className="font-heading text-sm font-bold text-white flex items-center gap-1.5">
+              <Headphones className="h-4 w-4 text-amber-400" />
+              Cue Episode to Audio Channel
+            </h3>
+            <div className="space-y-1.5 max-h-36 overflow-y-auto">
+              {episodes.slice(0, 5).map(ep => (
+                <div
+                  key={ep.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-1.5 text-xs"
+                >
+                  <span className="truncate text-slate-300">{ep.title}</span>
+                  <button
+                    type="button"
+                    onClick={() => cuePodcastToChannel(ep.id)}
+                    className="rounded bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/25 shrink-0"
+                  >
+                    Cue
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Live Poll Builder */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-heading text-sm font-bold text-white flex items-center gap-1.5">
+                <BarChart2 className="h-4 w-4 text-indigo-400" />
+                Live Poll Control
+              </h3>
+              {activeChannel?.activePoll && (
+                <button
+                  type="button"
+                  onClick={closePoll}
+                  className="text-xs font-medium text-red-400 hover:text-red-300"
+                >
+                  Close Poll
+                </button>
+              )}
+            </div>
+            <form onSubmit={handleCreatePoll} className="space-y-2">
+              <input
+                type="text"
+                value={pollQuestion}
+                onChange={e => setPollQuestion(e.target.value)}
+                placeholder="Ask your audience a question..."
+                className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={pollOptionsText}
+                onChange={e => setPollOptionsText(e.target.value)}
+                placeholder="Comma-separated options"
+                className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-indigo-600 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                Launch Live Poll
+              </button>
+            </form>
+          </div>
+
+          {/* Broadcaster Chat Feed */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-72 overflow-hidden">
+            <div className="border-b border-white/[0.08] px-4 py-2.5 text-xs font-bold text-white">
+              Host Chat Room
+            </div>
+            <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2">
+              {messages.map(m => (
+                <div key={m.id} className="text-xs">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      m.senderId !== 'system' &&
+                      openUserProfile(m.senderProfileId || m.senderId, {
+                        displayName: m.username,
+                        avatarColor: m.senderAvatarColor,
+                      })
+                    }
+                    className="font-semibold text-indigo-300 hover:underline mr-1.5"
+                  >
+                    {m.username}:
+                  </button>
+                  <span className="text-slate-200">{m.text}</span>
+                  <span className="ml-1.5 text-[10px] text-slate-500 tabular-nums">
+                    {formatClockTime(m.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                if (!chatInput.trim()) return;
+                sendChatMessage(chatInput);
+                setChatInput('');
+              }}
+              className="border-t border-white/[0.08] p-2.5 flex gap-2"
+            >
+              <input
+                type="text"
+                value={chatInput}
+                onChange={e => setChatInput(e.target.value)}
+                placeholder="Reply as host..."
+                className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                aria-label="Send host chat"
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </div>
+
+          {/* Multi-Stream RTMP Verifier */}
+          <form
+            onSubmit={handleVerifyRtmp}
+            className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-2.5"
+          >
+            <h3 className="font-heading text-sm font-bold text-white">Multi-Stream RTMP Check</h3>
+            <input
+              type="text"
+              value={ytUrl}
+              onChange={e => setYtUrl(e.target.value)}
+              placeholder="rtmp://..."
+              className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white"
+            />
+            <input
+              type="password"
+              value={ytKey}
+              onChange={e => setYtKey(e.target.value)}
+              placeholder="Stream key (min 6 chars)"
+              className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-white"
+            />
+            <button
+              type="submit"
+              className="w-full rounded-lg border border-white/10 bg-white/[0.06] py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.1]"
+            >
+              Verify Destination
+            </button>
+            {rtmpStatus && <p className="text-[11px] text-indigo-300">{rtmpStatus}</p>}
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};
