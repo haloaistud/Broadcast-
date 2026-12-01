@@ -6,7 +6,7 @@ import type { BroadcastChannelState } from '../types/studio';
 const MultiviewTile: React.FC<{
   channel: BroadcastChannelState;
   stream?: MediaStream;
-}> = ({ channel, stream }) => {
+}> = React.memo(({ channel, stream }) => {
   const { joinChannel, setViewerSubTab, openUserProfile, subscribeChannelMedia } = useStudio();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [tileMuted, setTileMuted] = useState(true);
@@ -18,23 +18,26 @@ const MultiviewTile: React.FC<{
   }, [channel.id, channel.isLive, stream, subscribeChannelMedia]);
 
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.srcObject = stream || null;
+    const el = videoRef.current;
+    if (el && el.srcObject !== (stream || null)) {
+      el.srcObject = stream || null;
+      if (stream) {
+        el.play().catch(() => {});
+      }
     }
   }, [stream]);
 
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#111827] overflow-hidden flex flex-col">
       <div className="relative aspect-video bg-[#080B11] flex items-center justify-center">
-        {stream ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted={tileMuted}
-            className="h-full w-full object-cover"
-          />
-        ) : (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted={tileMuted}
+          className={stream ? 'h-full w-full object-cover' : 'sr-only'}
+        />
+        {!stream && (
           <div className="flex flex-col items-center justify-center px-4 text-center">
             <Radio className={`h-7 w-7 mb-2 ${channel.isLive ? 'text-red-400' : 'text-slate-600'}`} />
             <p className="text-xs font-medium text-slate-300">
@@ -117,10 +120,19 @@ const MultiviewTile: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const MultiviewGrid: React.FC = () => {
-  const { channels, multiviewStreams, setViewerSubTab, setRole, hasCreatorProfile, openAuthModal } = useStudio();
+  const {
+    channels,
+    multiviewStreams,
+    localBroadcasterStream,
+    socketId,
+    setViewerSubTab,
+    setRole,
+    hasCreatorProfile,
+    openAuthModal,
+  } = useStudio();
 
   return (
     <div className="space-y-5">
@@ -159,9 +171,16 @@ export const MultiviewGrid: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-        {channels.map(ch => (
-          <MultiviewTile key={ch.id} channel={ch} stream={multiviewStreams[ch.id]} />
-        ))}
+        {channels.map(ch => {
+          const isSelf = Boolean(ch.isLive && socketId && ch.broadcasterId === socketId && localBroadcasterStream);
+          return (
+            <MultiviewTile
+              key={ch.id}
+              channel={ch}
+              stream={isSelf ? localBroadcasterStream || undefined : multiviewStreams[ch.id]}
+            />
+          );
+        })}
       </div>
     </div>
   );

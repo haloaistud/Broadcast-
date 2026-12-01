@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+@theme {
+  --font-heading: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
 :root {
   --bg-canvas: #0B0F17;
   --bg-surface: #111827;

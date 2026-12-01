@@ -28,6 +28,7 @@ export const AuthProfileModal: React.FC = () => {
   const [website, setWebsite] = useState('');
   const [twitter, setTwitter] = useState('');
   const [youtube, setYoutube] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -48,7 +49,7 @@ export const AuthProfileModal: React.FC = () => {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
-    await loginAccount(email, password);
+    await loginAccount(email, password, rememberMe);
     setSubmitting(false);
   };
 
@@ -64,6 +65,7 @@ export const AuthProfileModal: React.FC = () => {
       favoriteTopic,
       avatarColor,
       links: { website, twitter, youtube },
+      rememberMe,
     });
     setSubmitting(false);
   };
@@ -109,6 +111,13 @@ export const AuthProfileModal: React.FC = () => {
             </div>
           )}
 
+          {authModalTab === 'profile' && authUser && (
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200 flex items-center justify-between gap-2">
+              <span className="truncate">Saved account: {authUser.email}</span>
+              <span className="text-[11px] text-emerald-300 shrink-0">Session active</span>
+            </div>
+          )}
+
           {authModalTab !== 'profile' && (
             <div className="flex gap-1 rounded-lg bg-[#0B0F17] p-1 border border-white/[0.06]">
               <button
@@ -133,11 +142,13 @@ export const AuthProfileModal: React.FC = () => {
           )}
 
           {authModalTab === 'login' && (
-            <form onSubmit={handleLogin} className="space-y-3">
+            <form onSubmit={handleLogin} className="space-y-3" autoComplete="on">
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
                 <input
                   type="email"
+                  name="email"
+                  autoComplete="email"
                   required
                   value={email}
                   onChange={e => setEmail(e.target.value)}
@@ -149,6 +160,8 @@ export const AuthProfileModal: React.FC = () => {
                 <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
                 <input
                   type="password"
+                  name="password"
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={e => setPassword(e.target.value)}
@@ -156,6 +169,15 @@ export const AuthProfileModal: React.FC = () => {
                   className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
               </div>
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={e => setRememberMe(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                Keep me signed in on this browser (7-day saved session)
+              </label>
               <button
                 type="submit"
                 disabled={submitting}
@@ -167,33 +189,52 @@ export const AuthProfileModal: React.FC = () => {
           )}
 
           {(authModalTab === 'register' || authModalTab === 'profile') && (
-            <form onSubmit={authModalTab === 'register' ? handleRegister : handleSaveProfile} className="space-y-3">
+            <form
+              onSubmit={authModalTab === 'register' ? handleRegister : handleSaveProfile}
+              className="space-y-3"
+              autoComplete="on"
+            >
               {authModalTab === 'register' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={e => setEmail(e.target.value)}
-                      placeholder="creator@example.com"
-                      className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-                    />
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                      <input
+                        type="email"
+                        name="email"
+                        autoComplete="email"
+                        required
+                        value={email}
+                        onChange={e => setEmail(e.target.value)}
+                        placeholder="creator@example.com"
+                        className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
+                      <input
+                        type="password"
+                        name="password"
+                        autoComplete="new-password"
+                        required
+                        minLength={6}
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        placeholder="Min 6 characters"
+                        className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                     <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder="Min 6 characters"
-                      className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={e => setRememberMe(e.target.checked)}
+                      className="accent-indigo-500"
                     />
-                  </div>
-                </div>
+                    Keep login session & profile saved across reloads
+                  </label>
+                </>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -201,6 +242,8 @@ export const AuthProfileModal: React.FC = () => {
                   <label className="block text-xs font-medium text-slate-300 mb-1">Display Name</label>
                   <input
                     type="text"
+                    name="displayName"
+                    autoComplete="nickname"
                     required
                     minLength={2}
                     maxLength={40}

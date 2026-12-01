@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Check,
   Copy,
   Headphones,
+  Maximize,
   Mic,
   MicOff,
+  Minimize,
+  PictureInPicture2,
   Pin,
   PinOff,
   Play,
   Radio,
+  RefreshCw,
   Reply,
   Send,
   Share2,
@@ -19,6 +24,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
+import { UserAvatarBadge } from './UserAvatarBadge';
 import {
   copyTextSafe,
   FALLBACK_COVER_DATA_URI,
@@ -38,25 +44,39 @@ const GuestVideoCard: React.FC<{
   username: string;
   mode: 'video' | 'audio';
   muted: boolean;
+  isSelf: boolean;
   stream?: MediaStream;
-}> = ({ profileId, avatarColor, username, mode, muted, stream }) => {
+}> = ({ profileId, avatarColor, username, mode, muted, isSelf, stream }) => {
   const { openUserProfile } = useStudio();
   const vidRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    if (vidRef.current) {
+    if (vidRef.current && vidRef.current.srcObject !== (stream || null)) {
       vidRef.current.srcObject = stream || null;
+      if (stream) {
+        vidRef.current.play().catch(() => {});
+      }
     }
-  }, [stream]);
+    if (audioRef.current && audioRef.current.srcObject !== (stream || null)) {
+      audioRef.current.srcObject = stream || null;
+      if (stream && !isSelf) {
+        audioRef.current.play().catch(() => {});
+      }
+    }
+  }, [stream, isSelf]);
 
   return (
     <div className="rounded-lg border border-white/[0.08] bg-[#0B0F17] p-2.5 flex items-center gap-3">
+      {!isSelf && mode === 'audio' && stream && (
+        <audio ref={audioRef} autoPlay playsInline className="sr-only" />
+      )}
       {mode === 'video' && stream ? (
         <video
           ref={vidRef}
           autoPlay
           playsInline
-          muted
+          muted={isSelf || muted}
           className="h-12 w-16 rounded-md object-cover bg-black shrink-0"
         />
       ) : (
@@ -70,13 +90,13 @@ const GuestVideoCard: React.FC<{
         </button>
       )}
       <div className="min-w-0 flex-1">
-        <button
-          type="button"
-          onClick={() => openUserProfile(profileId, { displayName: username, avatarColor })}
-          className="truncate text-xs font-semibold text-white hover:text-indigo-300 hover:underline block text-left"
-        >
-          {username}
-        </button>
+        <UserAvatarBadge
+          profileId={profileId}
+          name={username}
+          avatarColor={avatarColor}
+          showAvatar={false}
+          nameClassName="text-xs font-semibold text-white hover:text-indigo-300"
+        />
         <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
           {mode === 'video' ? <Video className="h-3 w-3 text-indigo-400" /> : <Mic className="h-3 w-3 text-amber-400" />}
           <span>{mode === 'video' ? 'Video Guest' : 'Audio Guest'}</span>
@@ -97,7 +117,10 @@ export const ViewerStage: React.FC = () => {
     setViewerSubTab,
     preferredMediaChannel,
     setPreferredMediaChannel,
-    remoteStageStream,
+    effectiveStageStream,
+    isSelfBroadcastingActiveChannel,
+    reconnectViewerStream,
+    streamDiagnostics,
     viewerAudioLevel,
     setViewerAudioLevel,
     stageMuted,
@@ -128,6 +151,7 @@ export const ViewerStage: React.FC = () => {
     notify,
   } = useStudio();
 
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -135,14 +159,73 @@ export const ViewerStage: React.FC = () => {
   const [replyTo, setReplyTo] = useState<{ username: string; text: string } | null>(null);
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [copiedShare, setCopiedShare] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Sync WebRTC remote stream onto stage <video>
+  const effectiveMuted = stageMuted || isSelfBroadcastingActiveChannel;
+  const hasVisibleVideo = Boolean(
+    effectiveStageStream &&
+      preferredMediaChannel === 'video' &&
+      effectiveStageStream.getVideoTracks().some(t => t.readyState === 'live')
+  );
+
+  // Sync WebRTC stream onto persistent <video> element without re-triggering on slider ticks
   useEffect(() => {
-    if (stageVideoRef.current) {
-      stageVideoRef.current.srcObject = remoteStageStream || null;
-      stageVideoRef.current.volume = Math.min(1, Math.max(0, viewerAudioLevel / 100));
+    const el = stageVideoRef.current;
+    if (!el) return;
+    if (el.srcObject !== (effectiveStageStream || null)) {
+      el.srcObject = effectiveStageStream || null;
     }
-  }, [remoteStageStream, viewerAudioLevel]);
+    el.volume = Math.min(1, Math.max(0, viewerAudioLevel / 100));
+    el.muted = effectiveMuted;
+    if (effectiveStageStream && el.paused) {
+      el.play().catch(() => {
+        if (!el.muted) {
+          el.muted = true;
+          setStageMuted(true);
+          el.play().catch(() => {});
+        }
+      });
+    }
+  }, [effectiveStageStream, viewerAudioLevel, preferredMediaChannel, effectiveMuted, setStageMuted]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleStageFullscreen = async () => {
+    const container = stageContainerRef.current;
+    if (!container) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await container.requestFullscreen();
+      }
+    } catch {
+      notify('Fullscreen mode is blocked by the current viewport.', 'info');
+    }
+  };
+
+  const togglePictureInPicture = async () => {
+    const vid = stageVideoRef.current;
+    if (!vid || !hasVisibleVideo) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (document.pictureInPictureEnabled) {
+        await vid.requestPictureInPicture();
+      } else {
+        notify('Picture-in-Picture is not supported in this browser.', 'info');
+      }
+    } catch {
+      notify('Unable to enter Picture-in-Picture right now.', 'info');
+    }
+  };
 
   // Elapsed live broadcast timer
   useEffect(() => {
@@ -281,50 +364,55 @@ export const ViewerStage: React.FC = () => {
         {/* Left 8 Columns: Media Stage, Controls, Guests, Quick Podcasts */}
         <div className="xl:col-span-8 space-y-4">
           {/* Primary Video / Audio Channel Viewport */}
-          <div className="relative overflow-hidden rounded-xl border border-white/[0.08] bg-[#080B12] shadow-xl">
-            <div className="relative aspect-video w-full flex items-center justify-center">
-              {remoteStageStream && preferredMediaChannel === 'video' ? (
-                <video
-                  ref={stageVideoRef}
-                  autoPlay
-                  playsInline
-                  muted={stageMuted}
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                /* Hidden audio/video element when Audio Channel is prioritized with live stream */
-                <>
-                  {remoteStageStream && (
-                    <video
-                      ref={stageVideoRef}
-                      autoPlay
-                      playsInline
-                      muted={stageMuted}
-                      className="sr-only"
-                    />
-                  )}
-                  <div className="flex flex-col items-center justify-center px-6 text-center max-w-md">
-                    <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111827]">
-                      {preferredMediaChannel === 'audio' ? (
-                        <Headphones className="h-6 w-6 text-amber-400" />
-                      ) : (
-                        <Radio className={`h-6 w-6 ${activeChannel?.isLive ? 'text-red-400' : 'text-indigo-400'}`} />
-                      )}
-                    </div>
-                    <h2 className="font-heading text-lg font-bold text-white">
-                      {activeChannel?.isLive
-                        ? preferredMediaChannel === 'audio'
-                          ? 'Audio Channel Focus Active'
-                          : 'Connecting Video Feed...'
-                        : `${activeChannel?.name || 'Main Channel'} Ready`}
-                    </h2>
-                    <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                      {activeChannel?.isLive
-                        ? `${activeChannel.hostName || 'Broadcaster'} is live now. Use the volume slider below or click Unmute Audio.`
-                        : 'No live broadcast is active on this channel yet. Log in to Broadcaster Studio to go live, or browse the Podcast Catalog.'}
-                    </p>
+          <div
+            ref={stageContainerRef}
+            className="relative overflow-hidden rounded-xl border border-white/[0.08] bg-[#080B12] shadow-xl"
+          >
+            <div className="relative aspect-video w-full flex items-center justify-center bg-[#080B12]">
+              <video
+                ref={stageVideoRef}
+                autoPlay
+                playsInline
+                muted={effectiveMuted}
+                className={
+                  hasVisibleVideo
+                    ? 'h-full w-full object-cover'
+                    : 'sr-only'
+                }
+              />
+
+              {!hasVisibleVideo && (
+                <div className="flex flex-col items-center justify-center px-6 text-center max-w-md">
+                  <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111827]">
+                    {preferredMediaChannel === 'audio' ? (
+                      <Headphones className="h-6 w-6 text-amber-400" />
+                    ) : (
+                      <Radio className={`h-6 w-6 ${activeChannel?.isLive ? 'text-red-400' : 'text-indigo-400'}`} />
+                    )}
                   </div>
-                </>
+                  <h2 className="font-heading text-lg font-bold text-white">
+                    {activeChannel?.isLive
+                      ? preferredMediaChannel === 'audio'
+                        ? 'Audio Channel Focus Active'
+                        : 'Connecting Video Feed...'
+                      : `${activeChannel?.name || 'Main Channel'} Ready`}
+                  </h2>
+                  <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                    {activeChannel?.isLive
+                      ? `${activeChannel.hostName || 'Broadcaster'} is live now (${streamDiagnostics.viewerPeerState}). Use the volume slider below or click Reconnect Feed if video is delayed.`
+                      : 'No live broadcast is active on this channel yet. Log in to Broadcaster Studio to go live, or browse the Podcast Catalog.'}
+                  </p>
+                  {activeChannel?.isLive && !isSelfBroadcastingActiveChannel && (
+                    <button
+                      type="button"
+                      onClick={reconnectViewerStream}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Reconnect Video Feed
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* Top Overlay Scrim */}
@@ -344,6 +432,11 @@ export const ViewerStage: React.FC = () => {
                   <span className="truncate text-xs font-medium text-white">
                     {activeChannel?.scene || 'Video Channel: Main Cam'}
                   </span>
+                  {isSelfBroadcastingActiveChannel && (
+                    <span className="rounded bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                      Your Broadcast
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 font-mono text-[11px] text-slate-200 tabular-nums shrink-0">
@@ -382,7 +475,7 @@ export const ViewerStage: React.FC = () => {
               </div>
 
               {/* Unmute overlay button when live stream is playing muted */}
-              {remoteStageStream && stageMuted && (
+              {effectiveStageStream && stageMuted && !isSelfBroadcastingActiveChannel && (
                 <button
                   type="button"
                   onClick={() => setStageMuted(false)}
@@ -467,6 +560,42 @@ export const ViewerStage: React.FC = () => {
                   ))}
                 </div>
 
+                {hasVisibleVideo && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={togglePictureInPicture}
+                      aria-label="Toggle Picture in Picture"
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
+                    >
+                      <PictureInPicture2 className="h-3.5 w-3.5" />
+                      PiP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleStageFullscreen}
+                      aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
+                    >
+                      {isFullscreen ? <Minimize className="h-3.5 w-3.5" /> : <Maximize className="h-3.5 w-3.5" />}
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnostics(!showDiagnostics)}
+                  aria-label="Toggle stream diagnostics"
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                    showDiagnostics
+                      ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  Stream Info
+                </button>
+
                 <button
                   type="button"
                   onClick={handleCopyShareLink}
@@ -477,6 +606,39 @@ export const ViewerStage: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {/* Stream Diagnostics Bar */}
+            {showDiagnostics && (
+              <div className="border-t border-white/[0.06] bg-[#0B0F17] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-300">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>Peer: <strong className="text-white">{streamDiagnostics.viewerPeerState}</strong></span>
+                  <span>ICE: <strong className="text-white">{streamDiagnostics.viewerIceState}</strong></span>
+                  <span>Tracks: <strong className="text-indigo-300">{streamDiagnostics.remoteVideoTracks}V</strong> / <strong className="text-amber-300">{streamDiagnostics.remoteAudioTracks}A</strong></span>
+                  {streamDiagnostics.resolution && (
+                    <span>Res: <strong className="text-white">{streamDiagnostics.resolution}</strong></span>
+                  )}
+                  {streamDiagnostics.fps !== null && (
+                    <span>FPS: <strong className="text-emerald-300">{streamDiagnostics.fps}</strong></span>
+                  )}
+                  {streamDiagnostics.bitrateKbps !== null && (
+                    <span>Bitrate: <strong className="text-emerald-300">{streamDiagnostics.bitrateKbps} kbps</strong></span>
+                  )}
+                  {streamDiagnostics.lastError && (
+                    <span className="text-red-400 font-sans">{streamDiagnostics.lastError}</span>
+                  )}
+                </div>
+                {activeChannel?.isLive && !isSelfBroadcastingActiveChannel && (
+                  <button
+                    type="button"
+                    onClick={reconnectViewerStream}
+                    className="inline-flex items-center gap-1 rounded border border-indigo-400/30 bg-indigo-500/15 px-2 py-1 font-sans text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Reconnect Feed
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Concise Component Instructions */}
@@ -602,6 +764,7 @@ export const ViewerStage: React.FC = () => {
                     username={g.username}
                     mode={g.mode}
                     muted={g.muted}
+                    isSelf={g.socketId === socketId}
                     stream={g.socketId === socketId ? localGuestStream || undefined : guestStreams[g.socketId]}
                   />
                 ))}
@@ -617,55 +780,70 @@ export const ViewerStage: React.FC = () => {
           {/* Featured Podcasts Quick Strip */}
           <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="font-heading text-sm font-bold text-white">Featured Podcast Episodes</h3>
+              <h3 className="font-heading text-sm font-bold text-white">Podcast Episodes</h3>
               <button
                 type="button"
                 onClick={() => setViewerSubTab('podcasts')}
                 className="text-xs font-medium text-indigo-400 hover:text-indigo-300"
               >
-                Open Full Catalog
+                Open Podcast Studio
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {featuredPodcasts.map(ep => (
-                <div
-                  key={ep.id}
-                  className="rounded-lg border border-white/[0.06] bg-[#0B0F17] p-3 flex flex-col justify-between gap-2.5"
+            {featuredPodcasts.length === 0 ? (
+              <div className="rounded-lg border border-white/[0.06] bg-[#0B0F17] px-4 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-slate-400">
+                  No podcast episodes published yet. Import a live public RSS feed or upload audio inside Podcast Studio.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setViewerSubTab('podcasts')}
+                  className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 shrink-0"
                 >
-                  <div className="flex items-start gap-2.5">
-                    <img
-                      src={ep.coverUrl}
-                      alt={ep.title}
-                      referrerPolicy="no-referrer"
-                      onError={e => {
-                        e.currentTarget.src = FALLBACK_COVER_DATA_URI;
-                      }}
-                      className="h-10 w-10 rounded-md object-cover shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <div className="text-[10px] font-medium text-indigo-300 truncate">{ep.showName}</div>
-                      <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">
-                        {ep.title}
+                  Open Podcasts
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {featuredPodcasts.map(ep => (
+                  <div
+                    key={ep.id}
+                    className="rounded-lg border border-white/[0.06] bg-[#0B0F17] p-3 flex flex-col justify-between gap-2.5"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <img
+                        src={ep.coverUrl}
+                        alt={ep.title}
+                        referrerPolicy="no-referrer"
+                        onError={e => {
+                          e.currentTarget.src = FALLBACK_COVER_DATA_URI;
+                        }}
+                        className="h-10 w-10 rounded-md object-cover shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-medium text-indigo-300 truncate">{ep.showName}</div>
+                        <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">
+                          {ep.title}
+                        </div>
                       </div>
                     </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
+                      <span>{formatShortMinutes(ep.durationSeconds)}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          togglePodcastPlayback(ep);
+                          setViewerSubTab('podcasts');
+                        }}
+                        className="inline-flex items-center gap-1 font-semibold text-indigo-300 hover:text-white"
+                      >
+                        <Play className="h-3 w-3" />
+                        Listen
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>{formatShortMinutes(ep.durationSeconds)}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        togglePodcastPlayback(ep);
-                        setViewerSubTab('podcasts');
-                      }}
-                      className="inline-flex items-center gap-1 font-semibold text-indigo-300 hover:text-white"
-                    >
-                      <Play className="h-3 w-3" />
-                      Listen
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -764,35 +942,20 @@ export const ViewerStage: React.FC = () => {
                     className="group rounded-lg border border-white/[0.05] bg-[#0B0F17]/80 px-3 py-2 space-y-1"
                   >
                     {msg.replyTo && (
-                      <div className="text-[10px] text-slate-400 border-l-2 border-indigo-400/50 pl-2 truncate">
+                      <div className="rounded bg-indigo-500/10 px-2 py-0.5 text-[10px] text-indigo-200 truncate">
                         Replying to {msg.replyTo.username}: {msg.replyTo.text}
                       </div>
                     )}
                     <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openUserProfile(msg.senderProfileId || msg.senderId, {
-                            displayName: msg.username,
-                            avatarColor: msg.senderAvatarColor,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 text-left hover:underline min-w-0"
-                      >
-                        <span
-                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[9px] font-bold text-white"
-                          style={{ backgroundColor: msg.senderAvatarColor || '#6366f1' }}
-                        >
-                          {getInitials(msg.username)}
-                        </span>
-                        <span
-                          className={`truncate text-xs font-semibold ${
-                            msg.type === 'broadcaster' ? 'text-amber-300' : 'text-indigo-300'
-                          }`}
-                        >
-                          {msg.username}
-                        </span>
-                      </button>
+                      <UserAvatarBadge
+                        profileId={msg.senderProfileId || msg.senderId}
+                        name={msg.username}
+                        avatarColor={msg.senderAvatarColor}
+                        size="xs"
+                        nameClassName={`text-xs font-semibold ${
+                          msg.type === 'broadcaster' ? 'text-amber-300' : 'text-indigo-300'
+                        }`}
+                      />
 
                       <div className="flex items-center gap-1 opacity-70 group-hover:opacity-100 shrink-0">
                         <span className="text-[10px] text-slate-500 tabular-nums">

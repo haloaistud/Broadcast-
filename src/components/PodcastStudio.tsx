@@ -8,18 +8,20 @@ import {
   Play,
   Plus,
   Radio,
+  Rss,
   Search,
   Send,
   Trash2,
   Volume2,
 } from 'lucide-react';
+import type { PodcastEpisode } from '../types/studio';
 import { useStudio } from '../context/StudioContext';
+import { UserAvatarBadge } from './UserAvatarBadge';
 import {
   FALLBACK_COVER_DATA_URI,
   formatClockTime,
   formatDuration,
   formatShortMinutes,
-  getInitials,
 } from '../utils/format';
 
 const PODCAST_TOPICS = ['all', '#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming'];
@@ -41,6 +43,7 @@ export const PodcastStudio: React.FC = () => {
     selectEpisode,
     isPodcastPlaying,
     podcastPositionSec,
+    podcastDurationOverrideSec,
     podcastVolume,
     setPodcastVolume,
     togglePodcastPlayback,
@@ -51,8 +54,8 @@ export const PodcastStudio: React.FC = () => {
     toggleEpisodeInPlaylist,
     deletePlaylist,
     setAddPodcastModalOpen,
+    importPodcastRssFeed,
     cuePodcastToChannel,
-    openUserProfile,
     setViewerSubTab,
     hasCreatorProfile,
     openAuthModal,
@@ -60,6 +63,10 @@ export const PodcastStudio: React.FC = () => {
 
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [showPlaylistInput, setShowPlaylistInput] = useState(false);
+  const [showRssImport, setShowRssImport] = useState(false);
+  const [rssUrl, setRssUrl] = useState('');
+  const [rssTopic, setRssTopic] = useState<PodcastEpisode['topic']>('#Podcasts');
+  const [importingRss, setImportingRss] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [savingToPlaylistEpId, setSavingToPlaylistEpId] = useState<string | null>(null);
 
@@ -73,6 +80,18 @@ export const PodcastStudio: React.FC = () => {
     }
   };
 
+  const handleImportRss = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rssUrl.trim()) return;
+    setImportingRss(true);
+    const ok = await importPodcastRssFeed(rssUrl.trim(), rssTopic);
+    setImportingRss(false);
+    if (ok) {
+      setRssUrl('');
+      setShowRssImport(false);
+    }
+  };
+
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedEpisode || !commentText.trim()) return;
@@ -80,9 +99,12 @@ export const PodcastStudio: React.FC = () => {
     if (ok) setCommentText('');
   };
 
+  const effectiveDurationSec =
+    podcastDurationOverrideSec ?? selectedEpisode?.durationSeconds ?? 0;
+
   const progressPct =
-    selectedEpisode && selectedEpisode.durationSeconds > 0
-      ? Math.min(100, Math.round((podcastPositionSec / selectedEpisode.durationSeconds) * 100))
+    selectedEpisode && effectiveDurationSec > 0
+      ? Math.min(100, Math.round((podcastPositionSec / effectiveDurationSec) * 100))
       : 0;
 
   return (
@@ -97,13 +119,31 @@ export const PodcastStudio: React.FC = () => {
             Listen on demand, like episodes, organize saved playlists, comment with participants, or cue directly to the Audio Channel.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setViewerSubTab('stage')}
             className="rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/[0.06] whitespace-nowrap"
           >
             Back to Live Stage
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!hasCreatorProfile) {
+                openAuthModal('login', 'Log in with a profile to import public podcast RSS feeds.');
+                return;
+              }
+              setShowRssImport(prev => !prev);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap ${
+              showRssImport
+                ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
+                : 'border-white/10 bg-[#111827] text-slate-200 hover:bg-white/[0.06]'
+            }`}
+          >
+            <Rss className="h-3.5 w-3.5 text-amber-400" />
+            Import RSS Feed
           </button>
           <button
             type="button"
@@ -121,6 +161,51 @@ export const PodcastStudio: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Collapsible Real Public RSS Feed Importer */}
+      {showRssImport && (
+        <form
+          onSubmit={handleImportRss}
+          className="rounded-xl border border-indigo-400/30 bg-[#111827] p-4 space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-heading text-sm font-semibold text-white flex items-center gap-1.5">
+              <Rss className="h-4 w-4 text-amber-400" />
+              Import Public Podcast RSS / Atom Feed
+            </h2>
+            <span className="text-[11px] text-slate-400">Parses real MP3/M4A enclosures</span>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="url"
+              required
+              value={rssUrl}
+              onChange={e => setRssUrl(e.target.value)}
+              placeholder="https://feeds.simplecast.com/..."
+              className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            />
+            <select
+              value={rssTopic}
+              onChange={e => setRssTopic(e.target.value as PodcastEpisode['topic'])}
+              aria-label="RSS import topic"
+              className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+            >
+              {PODCAST_TOPICS.filter(t => t !== 'all').map(t => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              disabled={importingRss}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 shrink-0"
+            >
+              {importingRss ? 'Importing...' : 'Import Episodes'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* 4-KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -284,10 +369,46 @@ export const PodcastStudio: React.FC = () => {
           </div>
 
           {/* Episodes Table */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#111827] overflow-hidden">
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827]">
             {episodes.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-400">
-                No episodes match your current search or playlist filter.
+              <div className="p-8 text-center space-y-3">
+                <p className="text-xs text-slate-300">
+                  {podcastSearch || podcastTopic !== 'all' || activePlaylistId !== 'all'
+                    ? 'No episodes match your current search or playlist filter.'
+                    : 'Your Podcast Catalog starts empty (zero mock episodes). Import a real RSS feed or publish/record an episode.'}
+                </p>
+                {!podcastSearch && podcastTopic === 'all' && activePlaylistId === 'all' && (
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!hasCreatorProfile) {
+                          openAuthModal('login', 'Sign in to import a public RSS feed.');
+                          return;
+                        }
+                        setShowRssImport(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-400/40"
+                    >
+                      <Rss className="h-3.5 w-3.5 text-amber-400" />
+                      Import RSS Feed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!hasCreatorProfile) {
+                          openAuthModal('login', 'Sign in to publish an episode.');
+                          return;
+                        }
+                        setAddPodcastModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Publish / Record Episode
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="divide-y divide-white/[0.06]">
@@ -329,7 +450,10 @@ export const PodcastStudio: React.FC = () => {
                           </div>
                           <div className="mt-0.5 text-[11px] text-slate-400 truncate">
                             {ep.host} with {ep.guest} · {formatShortMinutes(ep.durationSeconds)} ·{' '}
-                            <span className="tabular-nums">{ep.plays.toLocaleString()} plays</span>
+                            <span className="tabular-nums">{ep.plays.toLocaleString()} plays</span> ·{' '}
+                            <span className={ep.audioUrl ? 'text-emerald-400' : 'text-slate-500'}>
+                              {ep.audioUrl ? 'Audio Ready' : 'Notes Only'}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -494,8 +618,8 @@ export const PodcastStudio: React.FC = () => {
                   <input
                     type="range"
                     min={0}
-                    max={selectedEpisode.durationSeconds}
-                    value={podcastPositionSec}
+                    max={Math.max(1, effectiveDurationSec)}
+                    value={Math.min(podcastPositionSec, Math.max(1, effectiveDurationSec))}
                     onChange={e => seekPodcast(Number(e.target.value))}
                     aria-label="Seek episode position"
                     className="w-full accent-indigo-500"
@@ -503,7 +627,7 @@ export const PodcastStudio: React.FC = () => {
                   <div className="mt-1 flex justify-between font-mono text-[11px] text-slate-400 tabular-nums">
                     <span>{formatDuration(podcastPositionSec)}</span>
                     <span>{progressPct}%</span>
-                    <span>{formatDuration(selectedEpisode.durationSeconds)}</span>
+                    <span>{formatDuration(effectiveDurationSec)}</span>
                   </div>
                 </div>
 
@@ -604,26 +728,12 @@ export const PodcastStudio: React.FC = () => {
                         className="rounded-lg border border-white/[0.06] bg-[#0B0F17]/80 p-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openUserProfile(comment.authorId, {
-                                displayName: comment.authorName,
-                                avatarColor: comment.authorAvatarColor,
-                              })
-                            }
-                            className="inline-flex items-center gap-2 text-left hover:underline"
-                          >
-                            <span
-                              className="inline-flex h-5 w-5 items-center justify-center rounded text-[9px] font-bold text-white"
-                              style={{ backgroundColor: comment.authorAvatarColor || '#6366f1' }}
-                            >
-                              {getInitials(comment.authorName)}
-                            </span>
-                            <span className="text-xs font-semibold text-slate-200">
-                              {comment.authorName}
-                            </span>
-                          </button>
+                          <UserAvatarBadge
+                            profileId={comment.authorId}
+                            name={comment.authorName}
+                            avatarColor={comment.authorAvatarColor}
+                            size="sm"
+                          />
                           <span className="text-[10px] text-slate-500 tabular-nums">
                             {formatClockTime(comment.createdAt)}
                           </span>

@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   BarChart2,
+  Camera,
   Circle,
   Copy,
+  Download,
+  Eye,
+  EyeOff,
   Headphones,
   Mic,
   MicOff,
@@ -17,7 +22,9 @@ import {
   X,
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
-import { copyTextSafe, formatClockTime, formatDuration, getInitials } from '../utils/format';
+import { UserAvatarBadge } from './UserAvatarBadge';
+import { copyTextSafe, formatClockTime, formatDuration } from '../utils/format';
+import type { StreamSourceMode } from '../types/studio';
 
 const TOPIC_OPTIONS = ['#LiveMusic', '#TechTalks', '#Podcasts', '#Gaming', 'General'];
 const SCENE_PRESETS = [
@@ -38,9 +45,20 @@ export const BroadcasterStudio: React.FC = () => {
     deleteDynamicChannel,
     localBroadcasterStream,
     isBroadcasting,
+    isPreviewingCamera,
     broadcasterMicMuted,
     broadcasterScreenSharing,
     isRecording,
+    lastRecordingUrl,
+    streamSourceMode,
+    videoDevices,
+    audioDevices,
+    selectedVideoDeviceId,
+    selectedAudioDeviceId,
+    previewBroadcasterCamera,
+    stopBroadcasterPreview,
+    applyCaptureSourceChange,
+    streamDiagnostics,
     startLiveBroadcast,
     stopLiveBroadcast,
     toggleBroadcasterMic,
@@ -85,8 +103,12 @@ export const BroadcasterStudio: React.FC = () => {
   const [rtmpStatus, setRtmpStatus] = useState<string | null>(null);
 
   useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localBroadcasterStream || null;
+    const el = localVideoRef.current;
+    if (el && el.srcObject !== (localBroadcasterStream || null)) {
+      el.srcObject = localBroadcasterStream || null;
+      if (localBroadcasterStream) {
+        el.play().catch(() => {});
+      }
     }
   }, [localBroadcasterStream]);
 
@@ -160,20 +182,23 @@ export const BroadcasterStudio: React.FC = () => {
 
   const handleVerifyRtmp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authToken) return;
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
       const res = await fetch('/api/multistream/verify', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        credentials: 'include',
+        headers,
         body: JSON.stringify({
           destinations: [{ platform: 'YouTube Live', url: ytUrl, key: ytKey }],
         }),
       });
       const data = await res.json();
-      setRtmpStatus(data.success ? 'RTMP Endpoint Verified Ready' : 'Invalid RTMP URL or Stream Key');
+      setRtmpStatus(data.success ? 'RTMP Endpoint Verified Ready' : data.error || 'Invalid RTMP URL or Stream Key');
     } catch {
       setRtmpStatus('Verification failed');
     }
@@ -189,7 +214,21 @@ export const BroadcasterStudio: React.FC = () => {
             Configure your Video & Audio channels, launch dynamic rooms, manage co-hosts, and broadcast live.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isBroadcasting && (
+            <button
+              type="button"
+              onClick={() =>
+                isPreviewingCamera
+                  ? stopBroadcasterPreview()
+                  : previewBroadcasterCamera(channelName, hostName || authUser?.displayName || 'Creator')
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs text-slate-200 hover:text-white"
+            >
+              {isPreviewingCamera ? <EyeOff className="h-3.5 w-3.5 text-amber-400" /> : <Eye className="h-3.5 w-3.5 text-indigo-400" />}
+              {isPreviewingCamera ? 'Stop Preview' : 'Preview Feed'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -222,34 +261,42 @@ export const BroadcasterStudio: React.FC = () => {
           {/* Local Camera / Canvas Monitor */}
           <div className="rounded-xl border border-white/[0.08] bg-[#080B12] overflow-hidden">
             <div className="relative aspect-video w-full flex items-center justify-center">
-              {localBroadcasterStream ? (
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="h-full w-full object-cover"
-                />
-              ) : (
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className={localBroadcasterStream ? 'h-full w-full object-cover' : 'sr-only'}
+              />
+              {!localBroadcasterStream && (
                 <div className="text-center px-6">
                   <Video className="h-8 w-8 text-slate-600 mx-auto mb-2" />
                   <p className="text-sm font-semibold text-slate-200">Studio Monitor Offline</p>
                   <p className="mt-1 text-xs text-slate-400">
-                    Click “Go Live Now” to capture camera/microphone or fallback Studio Canvas.
+                    Click “Preview Feed” to test video hardware, or “Go Live Now” to start streaming immediately.
                   </p>
                 </div>
               )}
 
-              {/* Live Stats Overlay */}
-              {isBroadcasting && (
+              {/* Live Stats / Preview Overlay */}
+              {(isBroadcasting || isPreviewingCamera) && (
                 <div className="absolute top-3 left-3 flex items-center gap-3 rounded-lg border border-white/15 bg-black/75 px-3 py-1.5 font-mono text-xs text-slate-100 backdrop-blur-md tabular-nums">
-                  <span className="inline-flex items-center gap-1.5 text-red-400 font-bold">
-                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
-                    ON AIR
-                  </span>
-                  <span>{formatDuration(elapsedSec)}</span>
-                  <span>{activeChannel?.viewerCount || 0} viewers</span>
-                  <span>{activeChannel?.reactionCount || 0} reactions</span>
+                  {isBroadcasting ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-red-400 font-bold">
+                        <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+                        ON AIR
+                      </span>
+                      <span>{formatDuration(elapsedSec)}</span>
+                      <span>{activeChannel?.viewerCount || 0} viewers</span>
+                      <span>{activeChannel?.reactionCount || 0} reactions</span>
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-amber-300 font-semibold">
+                      <Camera className="h-3.5 w-3.5" />
+                      PREVIEW ({streamDiagnostics.sourceKind})
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -296,11 +343,32 @@ export const BroadcasterStudio: React.FC = () => {
                   }`}
                 >
                   <Circle className={`h-3 w-3 ${isRecording ? 'fill-red-400 text-red-400' : ''}`} />
-                  {isRecording ? 'Recording Active' : 'Record'}
+                  {isRecording ? 'Stop & Save Recording' : 'Record'}
                 </button>
+
+                {lastRecordingUrl && !isRecording && (
+                  <a
+                    href={lastRecordingUrl}
+                    download={`broadcast-${Date.now()}.webm`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download
+                  </a>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
+                <select
+                  value={streamSourceMode}
+                  onChange={e => applyCaptureSourceChange(e.target.value as StreamSourceMode)}
+                  aria-label="Capture source mode"
+                  className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="camera">Source: Camera + Mic</option>
+                  <option value="screen">Source: Screen Share</option>
+                  <option value="canvas">Source: Studio Canvas</option>
+                </select>
                 <select
                   value={activeChannel?.scene || SCENE_PRESETS[0]}
                   onChange={e => updateChannelSettings(activeChannelId, { scene: e.target.value })}
@@ -312,6 +380,54 @@ export const BroadcasterStudio: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            {/* Hardware Device Selector & Outgoing WebRTC Diagnostics */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0B0F17] px-4 py-2 text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center gap-2">
+                {videoDevices.length > 0 && (
+                  <select
+                    value={selectedVideoDeviceId}
+                    onChange={e =>
+                      applyCaptureSourceChange(streamSourceMode, e.target.value, selectedAudioDeviceId)
+                    }
+                    aria-label="Camera device"
+                    className="max-w-[180px] rounded border border-white/10 bg-[#111827] px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    {videoDevices.map(d => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {audioDevices.length > 0 && (
+                  <select
+                    value={selectedAudioDeviceId}
+                    onChange={e =>
+                      applyCaptureSourceChange(streamSourceMode, selectedVideoDeviceId, e.target.value)
+                    }
+                    aria-label="Microphone device"
+                    className="max-w-[180px] rounded border border-white/10 bg-[#111827] px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    {audioDevices.map(d => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 font-mono tabular-nums">
+                <span className="inline-flex items-center gap-1 text-slate-300">
+                  <Activity className="h-3 w-3 text-indigo-400" />
+                  {streamDiagnostics.sourceKind}
+                </span>
+                <span>V:{streamDiagnostics.localVideoTracks}</span>
+                <span>A:{streamDiagnostics.localAudioTracks}</span>
+                <span>Peers:{streamDiagnostics.broadcasterPeerCount}</span>
               </div>
             </div>
           </div>
@@ -460,36 +576,26 @@ export const BroadcasterStudio: React.FC = () => {
 
               <div className="space-y-1.5 max-h-44 overflow-y-auto">
                 {connectedUsers.map(u => (
-                  <button
+                  <div
                     key={u.id}
-                    type="button"
-                    onClick={() =>
-                      openUserProfile(u.profileId, {
-                        displayName: u.username,
+                    className="flex w-full items-center justify-between rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-2 text-xs hover:border-indigo-400/40"
+                  >
+                    <UserAvatarBadge
+                      profileId={u.profileId}
+                      name={u.username}
+                      avatarColor={u.avatarColor}
+                      subtitle={u.activeChannelName}
+                      size="sm"
+                      fallback={{
                         role: u.role,
-                        avatarColor: u.avatarColor,
                         tagline: u.tagline,
                         isRegistered: u.isRegistered,
                         activeChannelId: u.activeChannelId,
                         activeChannelName: u.activeChannelName,
-                      })
-                    }
-                    className="flex w-full items-center justify-between rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-2 text-left text-xs hover:border-indigo-400/40"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[10px] font-bold text-white"
-                        style={{ backgroundColor: u.avatarColor || '#6366f1' }}
-                      >
-                        {getInitials(u.username)}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-slate-200">{u.username}</div>
-                        <div className="truncate text-[10px] text-slate-500">{u.activeChannelName}</div>
-                      </div>
-                    </div>
+                      }}
+                    />
                     <span className="text-[10px] capitalize text-indigo-300 shrink-0">{u.role}</span>
-                  </button>
+                  </div>
                 ))}
               </div>
 
@@ -533,21 +639,27 @@ export const BroadcasterStudio: React.FC = () => {
               Cue Episode to Audio Channel
             </h3>
             <div className="space-y-1.5 max-h-36 overflow-y-auto">
-              {episodes.slice(0, 5).map(ep => (
-                <div
-                  key={ep.id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-1.5 text-xs"
-                >
-                  <span className="truncate text-slate-300">{ep.title}</span>
-                  <button
-                    type="button"
-                    onClick={() => cuePodcastToChannel(ep.id)}
-                    className="rounded bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/25 shrink-0"
+              {episodes.length === 0 ? (
+                <p className="text-[11px] text-slate-500">
+                  No episodes yet. Record a broadcast or publish/import one in Podcast Studio.
+                </p>
+              ) : (
+                episodes.slice(0, 5).map(ep => (
+                  <div
+                    key={ep.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0B0F17] px-2.5 py-1.5 text-xs"
                   >
-                    Cue
-                  </button>
-                </div>
-              ))}
+                    <span className="truncate text-slate-300">{ep.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => cuePodcastToChannel(ep.id)}
+                      className="rounded bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/25 shrink-0"
+                    >
+                      Cue
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </div>
 

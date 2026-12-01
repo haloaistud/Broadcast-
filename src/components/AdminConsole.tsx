@@ -1,7 +1,8 @@
 import React, { useEffect } from 'react';
 import { RefreshCw, Shield, Star, UserX } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
-import { formatDuration, getInitials } from '../utils/format';
+import { UserAvatarBadge } from './UserAvatarBadge';
+import { formatDuration } from '../utils/format';
 
 export const AdminConsole: React.FC = () => {
   const {
@@ -11,7 +12,6 @@ export const AdminConsole: React.FC = () => {
     channels,
     refreshAdminData,
     performAdminAction,
-    openUserProfile,
     socketId,
   } = useStudio();
 
@@ -133,32 +133,21 @@ export const AdminConsole: React.FC = () => {
                 return (
                   <tr key={u.id} className="hover:bg-white/[0.02]">
                     <td className="px-4 py-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openUserProfile(u.profileId, {
-                            displayName: u.username,
-                            role: u.role,
-                            avatarColor: u.avatarColor,
-                            tagline: u.tagline,
-                            isRegistered: u.isRegistered,
-                            activeChannelId: u.activeChannelId,
-                            activeChannelName: u.activeChannelName,
-                          })
-                        }
-                        className="inline-flex items-center gap-2.5 text-left hover:underline"
-                      >
-                        <span
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[10px] font-bold text-white"
-                          style={{ backgroundColor: u.avatarColor || '#6366f1' }}
-                        >
-                          {getInitials(u.username)}
-                        </span>
-                        <div>
-                          <div className="font-semibold text-white">{u.username}</div>
-                          <div className="text-[11px] text-slate-500">{u.tagline}</div>
-                        </div>
-                      </button>
+                      <UserAvatarBadge
+                        profileId={u.profileId}
+                        name={u.username}
+                        avatarColor={u.avatarColor}
+                        subtitle={u.tagline}
+                        size="md"
+                        nameClassName="font-semibold text-white"
+                        fallback={{
+                          role: u.role,
+                          tagline: u.tagline,
+                          isRegistered: u.isRegistered,
+                          activeChannelId: u.activeChannelId,
+                          activeChannelName: u.activeChannelName,
+                        }}
+                      />
                     </td>
                     <td className="px-4 py-3 capitalize text-indigo-300 font-medium">{u.role}</td>
                     <td className="px-4 py-3 text-slate-300">{u.activeChannelName}</td>

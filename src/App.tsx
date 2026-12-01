@@ -1,17 +1,32 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { MotionConfig } from 'motion/react';
 import { StudioProvider, useStudio } from './context/StudioContext';
 import { TopBar } from './components/TopBar';
 import { SidebarDrawer } from './components/SidebarDrawer';
 import { ViewerStage } from './components/ViewerStage';
-import { MultiviewGrid } from './components/MultiviewGrid';
-import { PodcastStudio } from './components/PodcastStudio';
-import { BroadcasterStudio } from './components/BroadcasterStudio';
-import { AdminConsole } from './components/AdminConsole';
 import { AuthProfileModal } from './components/AuthProfileModal';
 import { PublicProfileModal } from './components/PublicProfileModal';
 import { AddPodcastModal } from './components/AddPodcastModal';
 import { ToastContainer } from './components/ToastContainer';
+
+const MultiviewGrid = lazy(() =>
+  import('./components/MultiviewGrid').then((m) => ({ default: m.MultiviewGrid }))
+);
+const PodcastStudio = lazy(() =>
+  import('./components/PodcastStudio').then((m) => ({ default: m.PodcastStudio }))
+);
+const BroadcasterStudio = lazy(() =>
+  import('./components/BroadcasterStudio').then((m) => ({ default: m.BroadcasterStudio }))
+);
+const AdminConsole = lazy(() =>
+  import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole }))
+);
+
+const ViewFallback: React.FC = () => (
+  <div className="flex min-h-[320px] items-center justify-center rounded-xl border border-white/10 bg-[#111827] text-xs font-medium text-slate-400">
+    Loading studio workspace...
+  </div>
+);
 
 const StudioShell: React.FC = () => {
   const { viewMode, viewerSubTab, hasCreatorProfile, openAuthModal } = useStudio();
@@ -73,7 +88,7 @@ const StudioShell: React.FC = () => {
       <TopBar />
       <SidebarDrawer />
       <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 lg:px-6">
-        {renderMainContent()}
+        <Suspense fallback={<ViewFallback />}>{renderMainContent()}</Suspense>
       </main>
       <AuthProfileModal />
       <PublicProfileModal />

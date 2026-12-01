@@ -1,7 +1,7 @@
 import React from 'react';
 import { Headphones, Plus, Radio, Tv, Users, X } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
-import { getInitials } from '../utils/format';
+import { UserAvatarBadge } from './UserAvatarBadge';
 
 const TOPIC_OPTIONS = ['all', '#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming'];
 
@@ -15,7 +15,6 @@ export const SidebarDrawer: React.FC = () => {
     setActiveTopicFilter,
     joinChannel,
     participants,
-    openUserProfile,
     setRole,
     setViewerSubTab,
     episodes,
@@ -192,37 +191,24 @@ export const SidebarDrawer: React.FC = () => {
             ) : (
               <div className="space-y-1">
                 {participants.map(person => (
-                  <button
+                  <div
                     key={person.id}
-                    type="button"
-                    onClick={() => {
-                      openUserProfile(person.profileId, {
-                        displayName: person.username,
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 hover:bg-white/[0.05] transition"
+                  >
+                    <UserAvatarBadge
+                      profileId={person.profileId}
+                      name={person.username}
+                      avatarColor={person.avatarColor}
+                      subtitle={`${person.isHost ? 'Host' : person.role} · ${person.tagline}`}
+                      size="md"
+                      nameClassName="text-xs font-medium text-slate-200"
+                      fallback={{
                         role: person.role,
-                        avatarColor: person.avatarColor,
                         tagline: person.tagline,
                         isRegistered: person.isRegistered,
-                      });
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left hover:bg-white/[0.05] transition"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[10px] font-bold text-white"
-                        style={{ backgroundColor: person.avatarColor || '#64748b' }}
-                      >
-                        {getInitials(person.username)}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-slate-200">
-                          {person.username}
-                        </div>
-                        <div className="truncate text-[10px] text-slate-400">
-                          {person.isHost ? 'Host' : person.role} · {person.tagline}
-                        </div>
-                      </div>
-                    </div>
-                  </button>
+                      }}
+                    />
+                  </div>
                 ))}
               </div>
             )}

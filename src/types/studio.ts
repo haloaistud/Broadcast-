@@ -1,9 +1,48 @@
-export type {
-  PodcastChapter,
-  PodcastComment,
-  PodcastEpisode,
-  PodcastPlaylist,
-} from '../data/podcastDataset';
+export interface PodcastChapter {
+  timeSec: number;
+  label: string;
+}
+
+export interface PodcastComment {
+  id: string;
+  episodeId: string;
+  authorId: string;
+  authorName: string;
+  authorAvatarColor: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface PodcastPlaylist {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  episodeIds: string[];
+  createdAt: string;
+}
+
+export interface PodcastEpisode {
+  id: string;
+  episodeNumber: number;
+  showName: string;
+  title: string;
+  host: string;
+  guest: string;
+  topic: '#Podcasts' | '#TechTalks' | '#LiveMusic' | '#Gaming';
+  publishedAt: string;
+  durationSeconds: number;
+  plays: number;
+  likes: number;
+  likedBy: string[];
+  comments: PodcastComment[];
+  coverUrl: string;
+  summary: string;
+  chapters: PodcastChapter[];
+  transcriptExcerpt: string;
+  audioUrl?: string;
+  sourceFeedUrl?: string;
+}
 
 export type AppViewMode = 'viewer' | 'broadcaster' | 'admin';
 export type ViewerSubTab = 'stage' | 'multiview' | 'podcasts';
@@ -164,4 +203,26 @@ export interface ToastItem {
   id: string;
   message: string;
   type: 'info' | 'success' | 'error';
+}
+
+export type StreamSourceMode = 'camera' | 'screen' | 'canvas';
+
+export interface MediaDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+export interface StreamDiagnostics {
+  viewerPeerState: RTCPeerConnectionState | 'idle';
+  viewerIceState: RTCIceConnectionState | 'idle';
+  broadcasterPeerCount: number;
+  remoteVideoTracks: number;
+  remoteAudioTracks: number;
+  localVideoTracks: number;
+  localAudioTracks: number;
+  sourceKind: string;
+  resolution: string | null;
+  fps: number | null;
+  bitrateKbps: number | null;
+  lastError: string | null;
 }

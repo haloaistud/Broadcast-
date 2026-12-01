@@ -7,6 +7,7 @@ import type {
   BroadcastSession,
   ChatMessage,
   ConnectedUserSnapshot,
+  MediaDeviceOption,
   PlatformStats,
   PodcastEpisode,
   PodcastPlaylist,
@@ -14,9 +15,18 @@ import type {
   ProfileLinks,
   PublicUserProfile,
   RoomParticipant,
+  StreamDiagnostics,
+  StreamSourceMode,
   ToastItem,
   ViewerSubTab,
 } from '../types/studio';
+import {
+  acquireStudioBroadcastStream,
+  enumerateStudioDevices,
+  readPeerTelemetry,
+  tuneVideoSenderQuality,
+} from '../utils/mediaCapture';
+import { RealPodcastAudioPlayer } from '../utils/podcastPlayer';
 
 interface FloatingReaction {
   id: string;
@@ -33,6 +43,7 @@ interface RegisterPayload {
   favoriteTopic: string;
   avatarColor: string;
   links: ProfileLinks;
+  rememberMe?: boolean;
 }
 
 interface ProfileUpdatePayload {
@@ -50,11 +61,12 @@ interface AddPodcastPayload {
   guest: string;
   topic: PodcastEpisode['topic'];
   durationMinutes: number;
+  durationSeconds?: number;
   summary: string;
+  audioUrl?: string;
 }
 
 interface StudioContextValue {
-  // Navigation & layout
   viewMode: AppViewMode;
   viewerSubTab: ViewerSubTab;
   setViewerSubTab: (tab: ViewerSubTab) => void;
@@ -64,7 +76,6 @@ interface StudioContextValue {
   setActiveTopicFilter: (topic: string) => void;
   setRole: (role: AppViewMode) => void;
 
-  // Socket & real-time room state
   socketId: string | null;
   connected: boolean;
   channels: BroadcastChannelState[];
@@ -76,13 +87,13 @@ interface StudioContextValue {
   typingUser: string | null;
   floatingReactions: FloatingReaction[];
 
-  // Audio/Video channel preference
   preferredMediaChannel: 'video' | 'audio';
   setPreferredMediaChannel: (mode: 'video' | 'audio') => void;
 
-  // WebRTC Streams
   localBroadcasterStream: MediaStream | null;
   remoteStageStream: MediaStream | null;
+  effectiveStageStream: MediaStream | null;
+  isSelfBroadcastingActiveChannel: boolean;
   multiviewStreams: Record<string, MediaStream>;
   guestStreams: Record<string, MediaStream>;
   localGuestStream: MediaStream | null;
@@ -92,16 +103,35 @@ interface StudioContextValue {
   setStageMuted: (muted: boolean) => void;
   rttMs: number | null;
   isBroadcasting: boolean;
+  isPreviewingCamera: boolean;
   broadcasterMicMuted: boolean;
   broadcasterScreenSharing: boolean;
   isRecording: boolean;
+  lastRecordingUrl: string | null;
+  streamSourceMode: StreamSourceMode;
+  setStreamSourceMode: (mode: StreamSourceMode) => void;
+  videoDevices: MediaDeviceOption[];
+  audioDevices: MediaDeviceOption[];
+  selectedVideoDeviceId: string;
+  setSelectedVideoDeviceId: (id: string) => void;
+  selectedAudioDeviceId: string;
+  setSelectedAudioDeviceId: (id: string) => void;
+  refreshMediaDevices: () => Promise<void>;
+  previewBroadcasterCamera: (labelName?: string, labelHost?: string) => Promise<void>;
+  stopBroadcasterPreview: () => void;
+  applyCaptureSourceChange: (
+    nextMode: StreamSourceMode,
+    nextVideoId?: string,
+    nextAudioId?: string
+  ) => Promise<void>;
+  reconnectViewerStream: () => void;
+  streamDiagnostics: StreamDiagnostics;
 
-  // Guest stage state
   guestJoined: boolean;
   guestMode: 'video' | 'audio';
   guestMuted: boolean;
 
-  // Auth & Profile state
+  authReady: boolean;
   authToken: string | null;
   authUser: AuthUser | null;
   hasCreatorProfile: boolean;
@@ -110,19 +140,17 @@ interface StudioContextValue {
   authReason: string | null;
   openAuthModal: (tab?: 'login' | 'register' | 'profile', reason?: string | null) => void;
   closeAuthModal: () => void;
-  loginAccount: (email: string, password: string) => Promise<boolean>;
+  loginAccount: (email: string, password: string, rememberMe?: boolean) => Promise<boolean>;
   registerAccount: (payload: RegisterPayload) => Promise<boolean>;
   updateProfile: (payload: ProfileUpdatePayload) => Promise<boolean>;
   logoutAccount: () => Promise<void>;
 
-  // Public Profile Modal
   profileModalOpen: boolean;
   profileModalLoading: boolean;
   inspectedProfile: PublicUserProfile | null;
   openUserProfile: (profileId: string, fallback?: Partial<PublicUserProfile>) => Promise<void>;
   closeUserProfile: () => void;
 
-  // Channel & Stream Actions
   joinChannel: (channelId: string) => void;
   subscribeChannelMedia: (channelId: string) => void;
   createDynamicChannel: (name: string, topic: string) => void;
@@ -134,7 +162,6 @@ interface StudioContextValue {
   toggleRecording: () => Promise<void>;
   updateChannelSettings: (channelId: string, settings: Record<string, unknown>) => void;
 
-  // Chat, Polls & Reactions
   sendChatMessage: (text: string, replyTo?: { username: string; text: string } | null) => void;
   emitTyping: (isTyping: boolean) => void;
   pinMessage: (messageId: string | null) => void;
@@ -143,19 +170,16 @@ interface StudioContextValue {
   submitVote: (optionIndex: number) => void;
   closePoll: () => void;
 
-  // Guest actions
   joinAsGuest: (mode: 'video' | 'audio') => Promise<void>;
   leaveGuestMode: () => void;
   toggleGuestMute: () => void;
   removeGuestAsHost: (guestId: string) => void;
 
-  // Admin & Analytics
   platformStats: PlatformStats | null;
   sessions: BroadcastSession[];
   refreshAdminData: () => Promise<void>;
   performAdminAction: (action: 'kick' | 'promote', targetId: string) => void;
 
-  // Podcast Dataset + Likes + Comments + Playlists
   episodes: (PodcastEpisode & { likedByMe?: boolean })[];
   playlists: PodcastPlaylist[];
   podcastSummary: PodcastSummary;
@@ -171,6 +195,7 @@ interface StudioContextValue {
   selectEpisode: (episode: PodcastEpisode & { likedByMe?: boolean }) => void;
   isPodcastPlaying: boolean;
   podcastPositionSec: number;
+  podcastDurationOverrideSec: number | null;
   podcastVolume: number;
   setPodcastVolume: (vol: number) => void;
   togglePodcastPlayback: (episode?: PodcastEpisode & { likedByMe?: boolean }) => void;
@@ -181,11 +206,12 @@ interface StudioContextValue {
   toggleEpisodeInPlaylist: (playlistId: string, episodeId: string) => Promise<void>;
   deletePlaylist: (playlistId: string) => Promise<void>;
   publishPodcastEpisode: (payload: AddPodcastPayload) => Promise<boolean>;
+  importPodcastRssFeed: (feedUrl: string, topic: PodcastEpisode['topic']) => Promise<boolean>;
+  uploadStudioMedia: (blob: Blob, mimeType?: string) => Promise<string | null>;
   cuePodcastToChannel: (episodeId: string) => void;
   addPodcastModalOpen: boolean;
   setAddPodcastModalOpen: (open: boolean) => void;
 
-  // Notifications
   toasts: ToastItem[];
   notify: (message: string, type?: ToastItem['type']) => void;
   dismissToast: (id: string) => void;
@@ -218,7 +244,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [preferredMediaChannel, setPreferredMediaChannel] = useState<'video' | 'audio'>('video');
 
-  // Streams & WebRTC UI state
+  // WebRTC Media & Diagnostics
   const [localBroadcasterStream, setLocalBroadcasterStream] = useState<MediaStream | null>(null);
   const [remoteStageStream, setRemoteStageStream] = useState<MediaStream | null>(null);
   const [multiviewStreams, setMultiviewStreams] = useState<Record<string, MediaStream>>({});
@@ -227,33 +253,50 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [viewerAudioLevel, setViewerAudioLevel] = useState(85);
   const [stageMuted, setStageMuted] = useState(true);
   const [rttMs, setRttMs] = useState<number | null>(null);
+  const [streamResolution, setStreamResolution] = useState<string | null>(null);
+  const [streamFps, setStreamFps] = useState<number | null>(null);
+  const [streamBitrateKbps, setStreamBitrateKbps] = useState<number | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const [isPreviewingCamera, setIsPreviewingCamera] = useState(false);
   const [broadcasterMicMuted, setBroadcasterMicMuted] = useState(false);
   const [broadcasterScreenSharing, setBroadcasterScreenSharing] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [lastRecordingUrl, setLastRecordingUrl] = useState<string | null>(null);
 
-  // Guest stage state
+  const [streamSourceMode, setStreamSourceMode] = useState<StreamSourceMode>('camera');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceOption[]>([]);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceOption[]>([]);
+  const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState('');
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState('');
+  const [captureKindLabel, setCaptureKindLabel] = useState<string>('idle');
+  const [viewerPeerState, setViewerPeerState] = useState<RTCPeerConnectionState | 'idle'>('idle');
+  const [viewerIceState, setViewerIceState] = useState<RTCIceConnectionState | 'idle'>('idle');
+  const [broadcasterPeerCount, setBroadcasterPeerCount] = useState(0);
+  const [streamError, setStreamError] = useState<string | null>(null);
+
+  // Guest Stage
   const [guestJoined, setGuestJoined] = useState(false);
   const [guestMode, setGuestMode] = useState<'video' | 'audio'>('audio');
   const [guestMuted, setGuestMuted] = useState(false);
 
-  // Auth & Profile state (in memory only)
+  // Auth & Profile
+  const [authReady, setAuthReady] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register' | 'profile'>('login');
   const [authReason, setAuthReason] = useState<string | null>(null);
 
-  // Public Profile modal state
+  // Public Profile Modal
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileModalLoading, setProfileModalLoading] = useState(false);
   const [inspectedProfile, setInspectedProfile] = useState<PublicUserProfile | null>(null);
 
-  // Admin state
+  // Admin
   const [platformStats, setPlatformStats] = useState<PlatformStats | null>(null);
   const [sessions, setSessions] = useState<BroadcastSession[]>([]);
 
-  // Podcast Dataset + Likes + Comments + Playlists state
+  // Podcasts
   const [episodes, setEpisodes] = useState<(PodcastEpisode & { likedByMe?: boolean })[]>([]);
   const [playlists, setPlaylists] = useState<PodcastPlaylist[]>([]);
   const [podcastSummary, setPodcastSummary] = useState<PodcastSummary>({
@@ -270,41 +313,46 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [isPodcastPlaying, setIsPodcastPlaying] = useState(false);
   const [podcastPositionSec, setPodcastPositionSec] = useState(0);
+  const [podcastDurationOverrideSec, setPodcastDurationOverrideSec] = useState<number | null>(null);
   const [podcastVolume, setPodcastVolume] = useState(80);
   const [addPodcastModalOpen, setAddPodcastModalOpen] = useState(false);
 
-  // Notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Mutable refs for real-time callbacks
+  // Refs
   const socketRef = useRef<Socket | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const activeChannelIdRef = useRef(activeChannelId);
+  const channelsRef = useRef<BroadcastChannelState[]>([]);
   const authTokenRef = useRef<string | null>(authToken);
   const authUserRef = useRef<AuthUser | null>(authUser);
   const localBroadcasterStreamRef = useRef<MediaStream | null>(null);
   const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
+  const canvasCleanupRef = useRef<(() => void) | null>(null);
   const localGuestStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingStartedAtRef = useRef<number>(0);
   const broadcasterPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const viewerPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const viewerPeerBroadcasterRef = useRef<Map<string, string>>(new Map());
+  const watchRequestCooldownRef = useRef<Map<string, number>>(new Map());
   const guestOutgoingPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const guestIncomingPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceCandidatesRef = useRef<Map<RTCPeerConnection, RTCIceCandidateInit[]>>(new Map());
+  const bytesTrackerRef = useRef<{ bytes: number; timestamp: number } | null>(null);
   const typingTimerRef = useRef<number | null>(null);
-
-  // Web Audio podcast synth refs
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const synthGainRef = useRef<GainNode | null>(null);
-  const synthOscRef = useRef<OscillatorNode | null>(null);
-  const podcastTimerRef = useRef<number | null>(null);
+  const podcastPlayerRef = useRef<RealPodcastAudioPlayer | null>(null);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannelId;
   }, [activeChannelId]);
-
+  useEffect(() => {
+    channelsRef.current = channels;
+  }, [channels]);
   useEffect(() => {
     authTokenRef.current = authToken;
   }, [authToken]);
-
   useEffect(() => {
     authUserRef.current = authUser;
   }, [authUser]);
@@ -314,7 +362,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setToasts(prev => [...prev.slice(-3), { id, message, type }]);
     window.setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
-    }, 3600);
+    }, 3800);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -327,6 +375,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const headers: Record<string, string> = {
       'x-client-id': authUserRef.current?.id || clientActorIdRef.current,
       'x-client-name': authUserRef.current?.displayName || 'Guest Listener',
+      'X-Requested-With': 'XMLHttpRequest',
     };
     if (authTokenRef.current) {
       headers.Authorization = `Bearer ${authTokenRef.current}`;
@@ -334,9 +383,16 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return headers;
   }, []);
 
-  // Load ICE servers
+  const refreshMediaDevices = useCallback(async () => {
+    const { videoDevices: vids, audioDevices: auds } = await enumerateStudioDevices();
+    setVideoDevices(vids);
+    setAudioDevices(auds);
+    setSelectedVideoDeviceId(prev => prev || vids[0]?.deviceId || '');
+    setSelectedAudioDeviceId(prev => prev || auds[0]?.deviceId || '');
+  }, []);
+
   useEffect(() => {
-    fetch('/api/rtc-config')
+    fetch('/api/rtc-config', { credentials: 'include' })
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
         if (data?.iceServers && Array.isArray(data.iceServers)) {
@@ -344,60 +400,52 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       })
       .catch(() => {});
-  }, []);
 
-  const stopSynthAudio = useCallback(() => {
-    if (podcastTimerRef.current) {
-      window.clearInterval(podcastTimerRef.current);
-      podcastTimerRef.current = null;
-    }
-    try {
-      synthOscRef.current?.stop();
-    } catch {
-      // ignore already stopped
-    }
-    synthOscRef.current = null;
-  }, []);
+    fetch('/api/auth/me', {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data?.user) {
+          if (data.token) setAuthToken(data.token);
+          setAuthUser(data.user);
+          if (socketRef.current && data.token) {
+            socketRef.current.emit('auth:authenticate', { token: data.token });
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => setAuthReady(true));
 
-  const startSynthAudio = useCallback((volumePct: number) => {
-    stopSynthAudio();
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioCtx();
-      }
-      if (audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
-      }
-      const osc = audioCtxRef.current.createOscillator();
-      const gain = audioCtxRef.current.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(146.83, audioCtxRef.current.currentTime);
-      gain.gain.setValueAtTime((volumePct / 100) * 0.035, audioCtxRef.current.currentTime);
-      osc.connect(gain);
-      gain.connect(audioCtxRef.current.destination);
-      osc.start();
-      synthOscRef.current = osc;
-      synthGainRef.current = gain;
-    } catch {
-      // AudioContext blocked or unavailable
+    refreshMediaDevices();
+  }, [refreshMediaDevices]);
+
+  // Real HTML5 Audio Podcast Player lifecycle
+  const getAudioPlayer = useCallback(() => {
+    if (!podcastPlayerRef.current) {
+      podcastPlayerRef.current = new RealPodcastAudioPlayer({
+        onTimeUpdate: sec => setPodcastPositionSec(sec),
+        onDurationLoaded: sec => setPodcastDurationOverrideSec(sec),
+        onEnded: () => setIsPodcastPlaying(false),
+        onPlaybackError: msg => {
+          setIsPodcastPlaying(false);
+          notify(msg, 'error');
+        },
+      });
     }
-  }, [stopSynthAudio]);
+    return podcastPlayerRef.current;
+  }, [notify]);
 
   useEffect(() => {
-    if (synthGainRef.current && audioCtxRef.current) {
-      synthGainRef.current.gain.setValueAtTime(
-        (podcastVolume / 100) * 0.035,
-        audioCtxRef.current.currentTime
-      );
-    }
+    podcastPlayerRef.current?.setVolume(podcastVolume);
   }, [podcastVolume]);
 
   useEffect(() => {
     return () => {
-      stopSynthAudio();
+      podcastPlayerRef.current?.stop();
     };
-  }, [stopSynthAudio]);
+  }, []);
 
   const fetchPodcasts = useCallback(async () => {
     try {
@@ -408,17 +456,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (podcastSort) params.set('sort', podcastSort);
 
       const res = await fetch(`/api/podcasts?${params.toString()}`, {
+        credentials: 'include',
         headers: actorHeaders(),
       });
       if (!res.ok) return;
       const data = await res.json();
       setEpisodes(Array.isArray(data.episodes) ? data.episodes : []);
-      if (Array.isArray(data.playlists)) {
-        setPlaylists(data.playlists);
-      }
-      if (data.summary) {
-        setPodcastSummary(data.summary);
-      }
+      if (Array.isArray(data.playlists)) setPlaylists(data.playlists);
+      if (data.summary) setPodcastSummary(data.summary);
       setSelectedEpisodeId(prev => {
         if (prev && Array.isArray(data.episodes) && data.episodes.some((e: PodcastEpisode) => e.id === prev)) {
           return prev;
@@ -439,12 +484,45 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return episodes.find(e => e.id === selectedEpisodeId) || episodes[0] || null;
   }, [episodes, selectedEpisodeId]);
 
+  const queueOrAddIceCandidate = useCallback(
+    async (pc: RTCPeerConnection, candidate: RTCIceCandidateInit) => {
+      if (!pc.remoteDescription) {
+        const list = pendingIceCandidatesRef.current.get(pc) || [];
+        list.push(candidate);
+        pendingIceCandidatesRef.current.set(pc, list);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore stale candidate
+      }
+    },
+    []
+  );
+
+  const flushPendingIceCandidates = useCallback(async (pc: RTCPeerConnection) => {
+    const queued = pendingIceCandidatesRef.current.get(pc);
+    if (!queued || queued.length === 0) return;
+    pendingIceCandidatesRef.current.delete(pc);
+    for (const c of queued) {
+      try {
+        await pc.addIceCandidate(c);
+      } catch {
+        // Ignore invalid candidate
+      }
+    }
+  }, []);
+
   const closeViewerPeerForChannel = useCallback((channelId: string) => {
     const pc = viewerPeersRef.current.get(channelId);
     if (pc) {
+      pendingIceCandidatesRef.current.delete(pc);
       pc.close();
       viewerPeersRef.current.delete(channelId);
     }
+    viewerPeerBroadcasterRef.current.delete(channelId);
+    watchRequestCooldownRef.current.delete(channelId);
     setMultiviewStreams(prev => {
       if (!prev[channelId]) return prev;
       const next = { ...prev };
@@ -453,12 +531,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
     if (channelId === activeChannelIdRef.current) {
       setRemoteStageStream(null);
+      setViewerPeerState('idle');
+      setViewerIceState('idle');
+      setStreamResolution(null);
+      setStreamFps(null);
+      setStreamBitrateKbps(null);
     }
   }, []);
 
   const closeGuestIncomingPeer = useCallback((guestId: string) => {
     const pc = guestIncomingPeersRef.current.get(guestId);
     if (pc) {
+      pendingIceCandidatesRef.current.delete(pc);
       pc.close();
       guestIncomingPeersRef.current.delete(guestId);
     }
@@ -470,7 +554,38 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
-  // Initialize Socket.IO connection
+  const requestChannelStream = useCallback(
+    (s: Socket, ch: BroadcastChannelState, force = false) => {
+      if (!ch.isLive || !ch.broadcasterId || ch.broadcasterId === s.id) return;
+      const existingPc = viewerPeersRef.current.get(ch.id);
+      const existingBc = viewerPeerBroadcasterRef.current.get(ch.id);
+      const isHealthy =
+        existingPc &&
+        existingBc === ch.broadcasterId &&
+        existingPc.connectionState !== 'failed' &&
+        existingPc.connectionState !== 'closed' &&
+        existingPc.connectionState !== 'disconnected';
+
+      if (!force && isHealthy) return;
+
+      const lastReq = watchRequestCooldownRef.current.get(ch.id) || 0;
+      if (!force && existingBc === ch.broadcasterId && Date.now() - lastReq < 1500) {
+        return;
+      }
+
+      if (existingPc && (force || existingBc !== ch.broadcasterId || !isHealthy)) {
+        closeViewerPeerForChannel(ch.id);
+      }
+
+      watchRequestCooldownRef.current.set(ch.id, Date.now());
+      viewerPeerBroadcasterRef.current.set(ch.id, ch.broadcasterId);
+      setStreamError(null);
+      s.emit('watch-stream', { channelId: ch.id, broadcasterId: ch.broadcasterId });
+    },
+    [closeViewerPeerForChannel]
+  );
+
+  // Socket.IO connection & real-time signaling handlers
   useEffect(() => {
     let activeSocket: Socket | null = null;
     let cancelled = false;
@@ -478,7 +593,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const setupSocket = async () => {
       let targetUrl = '';
       try {
-        const res = await fetch('/api/runtime-config');
+        const res = await fetch('/api/runtime-config', { credentials: 'include' });
         if (res.ok) {
           const cfg = await res.json();
           if (cfg?.socketUrl && typeof cfg.socketUrl === 'string') {
@@ -490,7 +605,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (cancelled) return;
 
-      const s = targetUrl ? io(targetUrl) : io();
+      const s = targetUrl
+        ? io(targetUrl, { withCredentials: true })
+        : io({ withCredentials: true });
       activeSocket = s;
       socketRef.current = s;
 
@@ -500,6 +617,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (authTokenRef.current) {
           s.emit('auth:authenticate', { token: authTokenRef.current });
         }
+        const deepLinkedChannel = new URLSearchParams(window.location.search).get('channel');
+        if (deepLinkedChannel && deepLinkedChannel !== 'main-stage') {
+          s.emit('channel:join', { channelId: deepLinkedChannel });
+        }
       });
 
       s.on('disconnect', () => {
@@ -507,6 +628,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       s.on('serverError', ({ message }: { message: string }) => {
+        setStreamError(message || null);
         notify(message || 'Server error occurred.', 'error');
       });
 
@@ -528,6 +650,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         list.forEach(ch => {
           if (!ch.isLive) {
             closeViewerPeerForChannel(ch.id);
+          } else if (ch.id === activeChannelIdRef.current && ch.broadcasterId !== s.id) {
+            requestChannelStream(s, ch);
           }
         });
       });
@@ -539,6 +663,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
         if (!ch.isLive) {
           closeViewerPeerForChannel(ch.id);
+        } else if (ch.id === activeChannelIdRef.current && ch.broadcasterId !== s.id) {
+          requestChannelStream(s, ch);
+        }
+      });
+
+      s.on('stream-status', (state: { isLive?: boolean; channelId?: string | null; broadcasterId?: string | null }) => {
+        if (state?.isLive && state.channelId === activeChannelIdRef.current && state.broadcasterId && state.broadcasterId !== s.id) {
+          const matched = channelsRef.current.find(c => c.id === state.channelId);
+          if (matched) requestChannelStream(s, matched);
         }
       });
 
@@ -557,9 +690,26 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setActiveChannelId(payload.channel.id);
           setMessages(Array.isArray(payload.chatHistory) ? payload.chatHistory : []);
           setParticipants(Array.isArray(payload.participants) ? payload.participants : []);
-          setRemoteStageStream(null);
+          if (!payload.channel.isLive) {
+            setRemoteStageStream(null);
+          } else {
+            const existingPc = viewerPeersRef.current.get(payload.channel.id);
+            const sameBroadcaster =
+              viewerPeerBroadcasterRef.current.get(payload.channel.id) === payload.channel.broadcasterId;
+            if (existingPc && sameBroadcaster) {
+              setMultiviewStreams(prev => {
+                if (prev[payload.channel.id]) {
+                  setRemoteStageStream(prev[payload.channel.id]);
+                }
+                return prev;
+              });
+            } else {
+              setRemoteStageStream(null);
+            }
+          }
+
           if (payload.channel.isLive && payload.channel.broadcasterId && payload.channel.broadcasterId !== s.id) {
-            s.emit('watch-stream', { channelId: payload.channel.id, broadcasterId: payload.channel.broadcasterId });
+            requestChannelStream(s, payload.channel);
           }
           payload.channel.guests?.forEach(g => {
             if (g.socketId !== s.id) {
@@ -576,14 +726,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       s.on('platform:users', (snapshot: ConnectedUserSnapshot[]) => {
-        if (Array.isArray(snapshot)) {
-          setConnectedUsers(snapshot);
-        }
+        if (Array.isArray(snapshot)) setConnectedUsers(snapshot);
       });
 
       s.on('newMessage', (msg: ChatMessage) => {
         if (!msg.channelId || msg.channelId === activeChannelIdRef.current) {
-          setMessages(prev => [...prev.slice(-79), msg]);
+          setMessages(prev => {
+            if (prev.some(m => m.id === msg.id)) return prev;
+            return [...prev.slice(-79), msg];
+          });
         }
       });
 
@@ -644,31 +795,50 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         notify(`Role updated to ${role}.`, 'success');
       });
 
-      // --- WebRTC Signaling: Broadcaster <-> Viewer ---
+      // Broadcaster -> Viewer WebRTC Signaling
       s.on('new-viewer', async ({ viewerId, channelId }: { viewerId: string; channelId?: string }) => {
         const stream = localBroadcasterStreamRef.current;
         if (!stream) return;
-        const existing = broadcasterPeersRef.current.get(viewerId);
-        if (existing) existing.close();
-
-        const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
-        broadcasterPeersRef.current.set(viewerId, pc);
-        stream.getTracks().forEach(track => pc.addTrack(track, stream));
-        pc.onicecandidate = e => {
-          if (e.candidate) {
-            s.emit('ice-candidate', { to: viewerId, candidate: e.candidate, channelId });
+        try {
+          const existing = broadcasterPeersRef.current.get(viewerId);
+          if (existing) {
+            pendingIceCandidatesRef.current.delete(existing);
+            existing.close();
           }
-        };
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        s.emit('offer', { to: viewerId, description: pc.localDescription, channelId });
+
+          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+          broadcasterPeersRef.current.set(viewerId, pc);
+          setBroadcasterPeerCount(broadcasterPeersRef.current.size);
+
+          stream.getTracks().forEach(track => pc.addTrack(track, stream));
+          await tuneVideoSenderQuality(pc);
+
+          pc.onicecandidate = e => {
+            if (e.candidate) {
+              s.emit('ice-candidate', { to: viewerId, candidate: e.candidate, channelId });
+            }
+          };
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+              broadcasterPeersRef.current.delete(viewerId);
+              setBroadcasterPeerCount(broadcasterPeersRef.current.size);
+            }
+          };
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          s.emit('offer', { to: viewerId, description: pc.localDescription, channelId });
+        } catch (err) {
+          setStreamError(err instanceof Error ? err.message : 'Failed to negotiate outgoing WebRTC offer.');
+        }
       });
 
       s.on('viewer-left', ({ viewerId }: { viewerId: string }) => {
         const pc = broadcasterPeersRef.current.get(viewerId);
         if (pc) {
+          pendingIceCandidatesRef.current.delete(pc);
           pc.close();
           broadcasterPeersRef.current.delete(viewerId);
+          setBroadcasterPeerCount(broadcasterPeersRef.current.size);
         }
       });
 
@@ -676,38 +846,99 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         'offer',
         async ({ from, description, channelId }: { from: string; description: RTCSessionDescriptionInit; channelId?: string }) => {
           const chKey = channelId || activeChannelIdRef.current;
-          const existing = viewerPeersRef.current.get(chKey);
-          if (existing) existing.close();
+          try {
+            const existing = viewerPeersRef.current.get(chKey);
+            let pc: RTCPeerConnection;
+            const isRenegotiation =
+              existing &&
+              viewerPeerBroadcasterRef.current.get(chKey) === from &&
+              existing.connectionState !== 'closed' &&
+              existing.connectionState !== 'failed';
 
-          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
-          viewerPeersRef.current.set(chKey, pc);
+            if (isRenegotiation && existing) {
+              pc = existing;
+            } else {
+              if (existing) {
+                pendingIceCandidatesRef.current.delete(existing);
+                existing.close();
+              }
+              pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+              viewerPeersRef.current.set(chKey, pc);
+              viewerPeerBroadcasterRef.current.set(chKey, from);
 
-          pc.ontrack = e => {
-            const incoming = e.streams[0];
-            if (!incoming) return;
-            setMultiviewStreams(prev => ({ ...prev, [chKey]: incoming }));
+              const assembledStream = new MediaStream();
+              const publishStream = () => {
+                const nextStream = new MediaStream(assembledStream.getTracks());
+                setMultiviewStreams(prev => ({ ...prev, [chKey]: nextStream }));
+                if (chKey === activeChannelIdRef.current) {
+                  setRemoteStageStream(nextStream);
+                  setStreamError(null);
+                }
+              };
+
+              pc.ontrack = e => {
+                const track = e.track;
+                if (track && !assembledStream.getTracks().some(t => t.id === track.id)) {
+                  assembledStream.addTrack(track);
+                  track.onunmute = publishStream;
+                }
+                if (e.streams?.[0]) {
+                  e.streams[0].getTracks().forEach(st => {
+                    if (!assembledStream.getTracks().some(t => t.id === st.id)) {
+                      assembledStream.addTrack(st);
+                    }
+                  });
+                }
+                publishStream();
+              };
+
+              pc.onicecandidate = e => {
+                if (e.candidate) {
+                  s.emit('ice-candidate', { to: from, candidate: e.candidate, channelId: chKey });
+                }
+              };
+
+              pc.onconnectionstatechange = () => {
+                if (chKey === activeChannelIdRef.current) {
+                  setViewerPeerState(pc.connectionState);
+                }
+                if (pc.connectionState === 'failed') {
+                  setStreamError('WebRTC peer connection failed — click Reconnect Feed to retry.');
+                }
+              };
+
+              pc.oniceconnectionstatechange = () => {
+                if (chKey === activeChannelIdRef.current) {
+                  setViewerIceState(pc.iceConnectionState);
+                }
+              };
+            }
+
             if (chKey === activeChannelIdRef.current) {
-              setRemoteStageStream(incoming);
+              setViewerPeerState(pc.connectionState);
+              setViewerIceState(pc.iceConnectionState);
             }
-          };
 
-          pc.onicecandidate = e => {
-            if (e.candidate) {
-              s.emit('ice-candidate', { to: from, candidate: e.candidate, channelId: chKey });
-            }
-          };
-
-          await pc.setRemoteDescription(description);
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          s.emit('answer', { to: from, description: pc.localDescription, channelId: chKey });
+            await pc.setRemoteDescription(description);
+            await flushPendingIceCandidates(pc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            s.emit('answer', { to: from, description: pc.localDescription, channelId: chKey });
+          } catch (err) {
+            setStreamError(err instanceof Error ? err.message : 'WebRTC offer negotiation failed.');
+          }
         }
       );
 
       s.on('answer', async ({ from, description }: { from: string; description: RTCSessionDescriptionInit }) => {
         const pc = broadcasterPeersRef.current.get(from);
         if (pc) {
-          await pc.setRemoteDescription(description);
+          try {
+            await pc.setRemoteDescription(description);
+            await flushPendingIceCandidates(pc);
+          } catch {
+            // Ignore duplicate/stale answer
+          }
         }
       });
 
@@ -715,18 +946,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         'ice-candidate',
         async ({ from, candidate, channelId }: { from: string; candidate: RTCIceCandidateInit; channelId?: string }) => {
           const chKey = channelId || activeChannelIdRef.current;
-          const pc = broadcasterPeersRef.current.get(from) || viewerPeersRef.current.get(chKey);
+          const viewerPc =
+            viewerPeerBroadcasterRef.current.get(chKey) === from
+              ? viewerPeersRef.current.get(chKey)
+              : undefined;
+          const pc = broadcasterPeersRef.current.get(from) || viewerPc;
           if (pc && candidate) {
-            try {
-              await pc.addIceCandidate(candidate);
-            } catch {
-              // ignore stale candidate
-            }
+            await queueOrAddIceCandidate(pc, candidate);
           }
         }
       );
 
-      // --- WebRTC Signaling: Guest Co-Host Stage ---
+      // Guest Co-Host Signaling
       s.on('guest:joined', ({ channelId, guest }: { channelId: string; guest: { socketId: string } }) => {
         if (channelId === activeChannelIdRef.current && guest.socketId !== s.id) {
           s.emit('guest:watch', { channelId, guestId: guest.socketId });
@@ -743,7 +974,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           localGuestStreamRef.current = null;
           setLocalGuestStream(null);
         }
-        guestOutgoingPeersRef.current.forEach(p => p.close());
+        guestOutgoingPeersRef.current.forEach(p => {
+          pendingIceCandidatesRef.current.delete(p);
+          p.close();
+        });
         guestOutgoingPeersRef.current.clear();
         setGuestJoined(false);
         notify('Removed from guest stage by host.', 'info');
@@ -752,58 +986,82 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       s.on('guest:new-subscriber', async ({ subscriberId, channelId }: { subscriberId: string; channelId?: string }) => {
         const gStream = localGuestStreamRef.current;
         if (!gStream) return;
-        const existing = guestOutgoingPeersRef.current.get(subscriberId);
-        if (existing) existing.close();
-        const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
-        guestOutgoingPeersRef.current.set(subscriberId, pc);
-        gStream.getTracks().forEach(track => pc.addTrack(track, gStream));
-        pc.onicecandidate = e => {
-          if (e.candidate) s.emit('guest-ice-candidate', { to: subscriberId, candidate: e.candidate, channelId });
-        };
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        s.emit('guest-offer', { to: subscriberId, description: pc.localDescription, channelId });
+        try {
+          const existing = guestOutgoingPeersRef.current.get(subscriberId);
+          if (existing) {
+            pendingIceCandidatesRef.current.delete(existing);
+            existing.close();
+          }
+          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+          guestOutgoingPeersRef.current.set(subscriberId, pc);
+          gStream.getTracks().forEach(track => pc.addTrack(track, gStream));
+          pc.onicecandidate = e => {
+            if (e.candidate) s.emit('guest-ice-candidate', { to: subscriberId, candidate: e.candidate, channelId });
+          };
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          s.emit('guest-offer', { to: subscriberId, description: pc.localDescription, channelId });
+        } catch {
+          // Ignore guest signaling interruption
+        }
       });
 
       s.on(
         'guest-offer',
         async ({ from, description, channelId }: { from: string; description: RTCSessionDescriptionInit; channelId?: string }) => {
-          const existing = guestIncomingPeersRef.current.get(from);
-          if (existing) existing.close();
-          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
-          guestIncomingPeersRef.current.set(from, pc);
-          pc.ontrack = e => {
-            if (e.streams[0]) {
-              setGuestStreams(prev => ({ ...prev, [from]: e.streams[0] }));
+          try {
+            const existing = guestIncomingPeersRef.current.get(from);
+            if (existing) {
+              pendingIceCandidatesRef.current.delete(existing);
+              existing.close();
             }
-          };
-          pc.onicecandidate = e => {
-            if (e.candidate) s.emit('guest-ice-candidate', { to: from, candidate: e.candidate, channelId });
-          };
-          await pc.setRemoteDescription(description);
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          s.emit('guest-answer', { to: from, description: pc.localDescription, channelId });
+            const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+            guestIncomingPeersRef.current.set(from, pc);
+            const gAssembled = new MediaStream();
+            pc.ontrack = e => {
+              if (e.track && !gAssembled.getTracks().some(t => t.id === e.track.id)) {
+                gAssembled.addTrack(e.track);
+              }
+              if (e.streams?.[0]) {
+                e.streams[0].getTracks().forEach(st => {
+                  if (!gAssembled.getTracks().some(t => t.id === st.id)) gAssembled.addTrack(st);
+                });
+              }
+              setGuestStreams(prev => ({ ...prev, [from]: new MediaStream(gAssembled.getTracks()) }));
+            };
+            pc.onicecandidate = e => {
+              if (e.candidate) s.emit('guest-ice-candidate', { to: from, candidate: e.candidate, channelId });
+            };
+            await pc.setRemoteDescription(description);
+            await flushPendingIceCandidates(pc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            s.emit('guest-answer', { to: from, description: pc.localDescription, channelId });
+          } catch {
+            // Ignore malformed guest offer
+          }
         }
       );
 
       s.on('guest-answer', async ({ from, description }: { from: string; description: RTCSessionDescriptionInit }) => {
         const pc = guestOutgoingPeersRef.current.get(from);
-        if (pc) await pc.setRemoteDescription(description);
+        if (pc) {
+          try {
+            await pc.setRemoteDescription(description);
+            await flushPendingIceCandidates(pc);
+          } catch {
+            // Ignore stale guest answer
+          }
+        }
       });
 
       s.on('guest-ice-candidate', async ({ from, candidate }: { from: string; candidate: RTCIceCandidateInit }) => {
         const pc = guestOutgoingPeersRef.current.get(from) || guestIncomingPeersRef.current.get(from);
         if (pc && candidate) {
-          try {
-            await pc.addIceCandidate(candidate);
-          } catch {
-            // ignore
-          }
+          await queueOrAddIceCandidate(pc, candidate);
         }
       });
 
-      // Podcast & Playlist real-time updates
       s.on('podcasts:added', () => fetchPodcasts());
       s.on('podcasts:updated', () => fetchPodcasts());
       s.on('podcasts:commented', () => fetchPodcasts());
@@ -819,33 +1077,81 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Poll RTT telemetry from active viewer peer connection
+  // Poll real WebRTC quality metrics (RTT, resolution, FPS, bitrate)
   useEffect(() => {
     const timer = window.setInterval(async () => {
       const pc = viewerPeersRef.current.get(activeChannelIdRef.current);
       if (!pc) {
         setRttMs(null);
+        setStreamResolution(null);
+        setStreamFps(null);
+        setStreamBitrateKbps(null);
+        bytesTrackerRef.current = null;
         return;
       }
       try {
-        const stats = await pc.getStats();
-        let found: number | null = null;
-        stats.forEach(report => {
-          if (report.type === 'candidate-pair' && report.state === 'succeeded' && typeof report.currentRoundTripTime === 'number') {
-            found = Math.round(report.currentRoundTripTime * 1000);
-          }
-        });
-        setRttMs(found);
+        const m = await readPeerTelemetry(pc, bytesTrackerRef.current);
+        bytesTrackerRef.current = m.nextTracker;
+        setRttMs(m.rttMs);
+        setStreamResolution(m.resolution);
+        setStreamFps(m.fps);
+        setStreamBitrateKbps(m.bitrateKbps);
       } catch {
         setRttMs(null);
       }
-    }, 3000);
+    }, 2500);
     return () => window.clearInterval(timer);
   }, []);
 
-  const activeChannel = useMemo(() => {
-    return channels.find(c => c.id === activeChannelId) || channels[0] || null;
-  }, [channels, activeChannelId]);
+  const activeChannel = useMemo(
+    () => channels.find(c => c.id === activeChannelId) || channels[0] || null,
+    [channels, activeChannelId]
+  );
+
+  const isSelfBroadcastingActiveChannel = Boolean(
+    activeChannel?.isLive &&
+      activeChannel.broadcasterId &&
+      socketId &&
+      activeChannel.broadcasterId === socketId &&
+      localBroadcasterStream
+  );
+
+  const effectiveStageStream = useMemo(() => {
+    if (isSelfBroadcastingActiveChannel && localBroadcasterStream) {
+      return localBroadcasterStream;
+    }
+    return remoteStageStream || (activeChannelId ? multiviewStreams[activeChannelId] : null) || null;
+  }, [isSelfBroadcastingActiveChannel, localBroadcasterStream, remoteStageStream, multiviewStreams, activeChannelId]);
+
+  const streamDiagnostics: StreamDiagnostics = useMemo(() => {
+    const activeStream = effectiveStageStream;
+    return {
+      viewerPeerState: isSelfBroadcastingActiveChannel ? 'connected' : viewerPeerState,
+      viewerIceState: isSelfBroadcastingActiveChannel ? 'connected' : viewerIceState,
+      broadcasterPeerCount,
+      remoteVideoTracks: activeStream?.getVideoTracks().length || 0,
+      remoteAudioTracks: activeStream?.getAudioTracks().length || 0,
+      localVideoTracks: localBroadcasterStream?.getVideoTracks().length || 0,
+      localAudioTracks: localBroadcasterStream?.getAudioTracks().length || 0,
+      sourceKind: captureKindLabel,
+      resolution: streamResolution,
+      fps: streamFps,
+      bitrateKbps: streamBitrateKbps,
+      lastError: streamError,
+    };
+  }, [
+    effectiveStageStream,
+    isSelfBroadcastingActiveChannel,
+    viewerPeerState,
+    viewerIceState,
+    broadcasterPeerCount,
+    localBroadcasterStream,
+    captureKindLabel,
+    streamResolution,
+    streamFps,
+    streamBitrateKbps,
+    streamError,
+  ]);
 
   const openAuthModal = useCallback(
     (tab: 'login' | 'register' | 'profile' = 'login', reason: string | null = null) => {
@@ -869,30 +1175,28 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       setViewModeState(role);
       socketRef.current?.emit('set-role', { role });
-      if (role === 'admin') {
-        // Refresh stats when entering admin
-        if (authTokenRef.current) {
-          fetch('/api/analytics/platform-stats', { headers: { Authorization: `Bearer ${authTokenRef.current}` } })
-            .then(r => (r.ok ? r.json() : null))
-            .then(d => d && setPlatformStats(d))
-            .catch(() => {});
-          fetch('/api/broadcast/sessions', { headers: { Authorization: `Bearer ${authTokenRef.current}` } })
-            .then(r => (r.ok ? r.json() : null))
-            .then(d => Array.isArray(d) && setSessions(d))
-            .catch(() => {});
-        }
+      if (role === 'admin' && (authTokenRef.current || authUserRef.current)) {
+        fetch('/api/analytics/platform-stats', { credentials: 'include', headers: actorHeaders() })
+          .then(r => (r.ok ? r.json() : null))
+          .then(d => d && setPlatformStats(d))
+          .catch(() => {});
+        fetch('/api/broadcast/sessions', { credentials: 'include', headers: actorHeaders() })
+          .then(r => (r.ok ? r.json() : null))
+          .then(d => Array.isArray(d) && setSessions(d))
+          .catch(() => {});
       }
     },
-    [hasCreatorProfile, openAuthModal]
+    [hasCreatorProfile, openAuthModal, actorHeaders]
   );
 
   const loginAccount = useCallback(
-    async (email: string, password: string) => {
+    async (email: string, password: string, rememberMe = true) => {
       try {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password }),
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({ email, password, rememberMe }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -907,7 +1211,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setAuthReason('Complete your display name to unlock creator tools.');
         } else {
           setAuthModalOpen(false);
-          notify(`Signed in as ${data.user.displayName}.`, 'success');
+          notify(`Signed in as ${data.user.displayName}. Session saved.`, 'success');
         }
         fetchPodcasts();
         return true;
@@ -924,8 +1228,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch('/api/auth/register', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({ ...payload, rememberMe: payload.rememberMe !== false }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -936,7 +1241,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setAuthUser(data.user);
         socketRef.current?.emit('auth:authenticate', { token: data.token });
         setAuthModalOpen(false);
-        notify(`Welcome, ${data.user.displayName}. Broadcaster & Admin channels unlocked.`, 'success');
+        notify(`Welcome, ${data.user.displayName}. Account & profile saved.`, 'success');
         fetchPodcasts();
         return true;
       } catch {
@@ -949,17 +1254,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const updateProfile = useCallback(
     async (payload: ProfileUpdatePayload) => {
-      if (!authTokenRef.current) {
+      if (!authTokenRef.current && !authUserRef.current) {
         notify('Please log in first.', 'error');
         return false;
       }
       try {
         const res = await fetch('/api/auth/profile', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authTokenRef.current}`,
-          },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify(payload),
         });
         const data = await res.json();
@@ -968,7 +1271,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
         setAuthUser(data.user);
-        socketRef.current?.emit('auth:authenticate', { token: authTokenRef.current });
+        if (authTokenRef.current) {
+          socketRef.current?.emit('auth:authenticate', { token: authTokenRef.current });
+        }
         setAuthModalOpen(false);
         notify('Creator profile saved.', 'success');
         fetchPodcasts();
@@ -978,16 +1283,16 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return false;
       }
     },
-    [notify, fetchPodcasts]
+    [notify, fetchPodcasts, actorHeaders]
   );
 
   const logoutAccount = useCallback(async () => {
-    if (authTokenRef.current) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${authTokenRef.current}` },
-      }).catch(() => {});
-    }
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: actorHeaders(),
+    }).catch(() => {});
+
     setAuthToken(null);
     setAuthUser(null);
     setViewModeState('viewer');
@@ -995,7 +1300,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     socketRef.current?.emit('auth:logout');
     notify('Signed out to Listener mode.', 'info');
     fetchPodcasts();
-  }, [notify, fetchPodcasts]);
+  }, [notify, fetchPodcasts, actorHeaders]);
 
   const openUserProfile = useCallback(
     async (profileId: string, fallback?: Partial<PublicUserProfile>) => {
@@ -1019,15 +1324,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
       }
       try {
-        const res = await fetch(`/api/users/${encodeURIComponent(profileId)}/profile`);
+        const res = await fetch(`/api/users/${encodeURIComponent(profileId)}/profile`, {
+          credentials: 'include',
+        });
         if (res.ok) {
           const data = await res.json();
-          if (data?.profile) {
-            setInspectedProfile(data.profile);
-          }
+          if (data?.profile) setInspectedProfile(data.profile);
         }
       } catch {
-        // Fallback stays displayed
+        // Fallback stays shown
       } finally {
         setProfileModalLoading(false);
       }
@@ -1040,18 +1345,42 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setInspectedProfile(null);
   }, []);
 
-  const joinChannel = useCallback((channelId: string) => {
-    setActiveChannelId(channelId);
-    setRemoteStageStream(null);
-    socketRef.current?.emit('channel:join', { channelId });
-  }, []);
+  const joinChannel = useCallback(
+    (channelId: string) => {
+      setActiveChannelId(channelId);
+      setStreamError(null);
+      setRemoteStageStream(multiviewStreams[channelId] || null);
+      socketRef.current?.emit('channel:join', { channelId });
+    },
+    [multiviewStreams]
+  );
 
-  const subscribeChannelMedia = useCallback((channelId: string) => {
-    const target = channels.find(c => c.id === channelId);
-    if (target?.isLive && target.broadcasterId && target.broadcasterId !== socketRef.current?.id) {
-      socketRef.current?.emit('watch-stream', { channelId, broadcasterId: target.broadcasterId });
+  // Stable callback using channelsRef so MultiviewGrid tiles do not spam watch-stream
+  const subscribeChannelMedia = useCallback(
+    (channelId: string) => {
+      const target = channelsRef.current.find(c => c.id === channelId);
+      if (target && socketRef.current) {
+        requestChannelStream(socketRef.current, target);
+      }
+    },
+    [requestChannelStream]
+  );
+
+  const reconnectViewerStream = useCallback(() => {
+    const ch = channelsRef.current.find(c => c.id === activeChannelIdRef.current);
+    const s = socketRef.current;
+    if (!ch || !s) return;
+    if (!ch.isLive || !ch.broadcasterId) {
+      notify('Channel is currently in standby (no active live broadcaster).', 'info');
+      return;
     }
-  }, [channels]);
+    if (ch.broadcasterId === s.id) {
+      notify('You are currently broadcasting this channel locally.', 'info');
+      return;
+    }
+    requestChannelStream(s, ch, true);
+    notify('Reconnecting live WebRTC video & audio feed...', 'info');
+  }, [requestChannelStream, notify]);
 
   const createDynamicChannel = useCallback(
     (name: string, topic: string) => {
@@ -1075,6 +1404,266 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [hasCreatorProfile, openAuthModal]
   );
 
+  const releaseLocalBroadcasterMedia = useCallback(() => {
+    if (canvasCleanupRef.current) {
+      canvasCleanupRef.current();
+      canvasCleanupRef.current = null;
+    }
+    if (localBroadcasterStreamRef.current) {
+      localBroadcasterStreamRef.current.getTracks().forEach(t => t.stop());
+      localBroadcasterStreamRef.current = null;
+    }
+    cameraTrackRef.current = null;
+    setLocalBroadcasterStream(null);
+    setIsPreviewingCamera(false);
+    setBroadcasterScreenSharing(false);
+    setCaptureKindLabel('idle');
+  }, []);
+
+  const previewBroadcasterCamera = useCallback(
+    async (labelName = 'Studio Preview', labelHost = authUserRef.current?.displayName || 'Creator') => {
+      if (isBroadcasting) return;
+      releaseLocalBroadcasterMedia();
+      const acquired = await acquireStudioBroadcastStream({
+        sourceMode: streamSourceMode,
+        videoDeviceId: selectedVideoDeviceId,
+        audioDeviceId: selectedAudioDeviceId,
+        labelName,
+        labelHost,
+        onFallbackNotice: msg => notify(msg, 'info'),
+      });
+      await refreshMediaDevices();
+      canvasCleanupRef.current = acquired.cleanupCanvas;
+      localBroadcasterStreamRef.current = acquired.stream;
+      cameraTrackRef.current = acquired.stream.getVideoTracks()[0] || null;
+      setLocalBroadcasterStream(acquired.stream);
+      setIsPreviewingCamera(true);
+      setBroadcasterScreenSharing(acquired.kind === 'screen-share');
+      setCaptureKindLabel(acquired.kind);
+    },
+    [
+      isBroadcasting,
+      releaseLocalBroadcasterMedia,
+      streamSourceMode,
+      selectedVideoDeviceId,
+      selectedAudioDeviceId,
+      notify,
+      refreshMediaDevices,
+    ]
+  );
+
+  const stopBroadcasterPreview = useCallback(() => {
+    if (isBroadcasting) return;
+    releaseLocalBroadcasterMedia();
+  }, [isBroadcasting, releaseLocalBroadcasterMedia]);
+
+  const replaceLiveStreamTracks = useCallback(async (nextStream: MediaStream, nextKind: string) => {
+    const prevStream = localBroadcasterStreamRef.current;
+    localBroadcasterStreamRef.current = nextStream;
+    cameraTrackRef.current = nextStream.getVideoTracks()[0] || null;
+    setLocalBroadcasterStream(nextStream);
+    setCaptureKindLabel(nextKind);
+    setBroadcasterScreenSharing(nextKind === 'screen-share');
+
+    const nextVideoTrack = nextStream.getVideoTracks()[0] || null;
+    const nextAudioTrack = nextStream.getAudioTracks()[0] || null;
+
+    for (const [viewerId, pc] of broadcasterPeersRef.current.entries()) {
+      let needsOffer = false;
+      if (nextVideoTrack) {
+        const vSender = pc.getSenders().find(s => s.track?.kind === 'video');
+        if (vSender) {
+          await vSender.replaceTrack(nextVideoTrack);
+        } else {
+          pc.addTrack(nextVideoTrack, nextStream);
+          needsOffer = true;
+        }
+      }
+      if (nextAudioTrack) {
+        const aSender = pc.getSenders().find(s => s.track?.kind === 'audio');
+        if (aSender) {
+          await aSender.replaceTrack(nextAudioTrack);
+        } else {
+          pc.addTrack(nextAudioTrack, nextStream);
+          needsOffer = true;
+        }
+      }
+      if (needsOffer) {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          socketRef.current?.emit('offer', {
+            to: viewerId,
+            description: pc.localDescription,
+            channelId: activeChannelIdRef.current,
+          });
+        } catch {
+          // Ignore renegotiation error
+        }
+      }
+    }
+
+    if (prevStream && prevStream !== nextStream) {
+      prevStream.getTracks().forEach(t => {
+        if (t !== nextVideoTrack && t !== nextAudioTrack) t.stop();
+      });
+    }
+  }, []);
+
+  // Hot-swap capture source or camera/mic devices even while live or previewing
+  const applyCaptureSourceChange = useCallback(
+    async (nextMode: StreamSourceMode, nextVideoId?: string, nextAudioId?: string) => {
+      setStreamSourceMode(nextMode);
+      const vidId = nextVideoId ?? selectedVideoDeviceId;
+      const audId = nextAudioId ?? selectedAudioDeviceId;
+      if (nextVideoId !== undefined) setSelectedVideoDeviceId(nextVideoId);
+      if (nextAudioId !== undefined) setSelectedAudioDeviceId(nextAudioId);
+
+      if (!isBroadcasting && !isPreviewingCamera) return;
+
+      const ch = channelsRef.current.find(c => c.id === activeChannelIdRef.current);
+      const acquired = await acquireStudioBroadcastStream({
+        sourceMode: nextMode,
+        videoDeviceId: vidId,
+        audioDeviceId: audId,
+        labelName: ch?.name || 'Live Channel',
+        labelHost: authUserRef.current?.displayName || 'Creator',
+        onFallbackNotice: msg => notify(msg, 'info'),
+      });
+      if (canvasCleanupRef.current) canvasCleanupRef.current();
+      canvasCleanupRef.current = acquired.cleanupCanvas;
+      await replaceLiveStreamTracks(acquired.stream, acquired.kind);
+    },
+    [selectedVideoDeviceId, selectedAudioDeviceId, isBroadcasting, isPreviewingCamera, notify, replaceLiveStreamTracks]
+  );
+
+  const uploadStudioMedia = useCallback(
+    async (blob: Blob, mimeType?: string): Promise<string | null> => {
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': mimeType || blob.type || 'audio/webm',
+          'X-Requested-With': 'XMLHttpRequest',
+        };
+        if (authTokenRef.current) {
+          headers.Authorization = `Bearer ${authTokenRef.current}`;
+        }
+        const res = await fetch('/api/media/upload', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: blob,
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return data.url || null;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const toggleRecording = useCallback(async () => {
+    if (!hasCreatorProfile) {
+      openAuthModal('login', 'Sign in with a creator profile to record broadcasts.');
+      return;
+    }
+    if (!isRecording) {
+      const stream = localBroadcasterStreamRef.current;
+      if (!stream) {
+        notify('Start previewing or go live before recording.', 'error');
+        return;
+      }
+      if (typeof MediaRecorder === 'undefined') {
+        notify('MediaRecorder is not supported in this browser.', 'error');
+        return;
+      }
+      try {
+        const preferredTypes = [
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm',
+          'audio/webm',
+        ];
+        const mimeType = preferredTypes.find(t => MediaRecorder.isTypeSupported(t)) || '';
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        recordedChunksRef.current = [];
+        recordingStartedAtRef.current = Date.now();
+        recorder.ondataavailable = e => {
+          if (e.data && e.data.size > 0) recordedChunksRef.current.push(e.data);
+        };
+        recorder.start(1000);
+        mediaRecorderRef.current = recorder;
+        setIsRecording(true);
+        notify('Live recording started (MediaRecorder active).', 'success');
+      } catch {
+        notify('Unable to start browser MediaRecorder on current tracks.', 'error');
+      }
+      return;
+    }
+
+    const recorder = mediaRecorderRef.current;
+    if (!recorder) {
+      setIsRecording(false);
+      return;
+    }
+
+    const stoppedBlob = await new Promise<Blob>(resolve => {
+      recorder.onstop = () => {
+        resolve(new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'video/webm' }));
+      };
+      recorder.stop();
+    });
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+
+    if (stoppedBlob.size === 0) {
+      notify('Recording stopped with empty buffer.', 'info');
+      return;
+    }
+
+    const durationSeconds = Math.max(
+      5,
+      Math.round((Date.now() - recordingStartedAtRef.current) / 1000)
+    );
+    const localObjectUrl = URL.createObjectURL(stoppedBlob);
+    setLastRecordingUrl(localObjectUrl);
+
+    const uploadedUrl = await uploadStudioMedia(stoppedBlob, stoppedBlob.type || 'video/webm');
+    if (uploadedUrl) {
+      const ch = channelsRef.current.find(c => c.id === activeChannelIdRef.current);
+      const validTopic: PodcastEpisode['topic'] =
+        ch?.topic === '#TechTalks' || ch?.topic === '#LiveMusic' || ch?.topic === '#Gaming'
+          ? ch.topic
+          : '#Podcasts';
+      const title = `${ch?.name || 'Live Channel'} Recording (${new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      })})`;
+
+      await fetch('/api/podcasts', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+        body: JSON.stringify({
+          title,
+          showName: ch?.name || 'Live Channel Archive',
+          guest: 'Live Audience',
+          topic: validTopic,
+          durationSeconds,
+          summary: `Captured directly from live stream on ${ch?.name || 'Main Channel'}.`,
+          audioUrl: uploadedUrl,
+        }),
+      })
+        .then(r => (r.ok ? fetchPodcasts() : null))
+        .catch(() => {});
+
+      notify('Recording uploaded & saved to Podcast Catalog.', 'success');
+    } else {
+      notify('Recording saved locally — click Download Recording to save file.', 'info');
+    }
+  }, [hasCreatorProfile, openAuthModal, isRecording, notify, uploadStudioMedia, actorHeaders, fetchPodcasts]);
+
   const startLiveBroadcast = useCallback(
     async (channelId: string, name: string, topic: string, hostName: string) => {
       if (!hasCreatorProfile) {
@@ -1082,37 +1671,31 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
       try {
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        } catch {
-          // Graceful fallback to audio or synthesized studio canvas if camera unavailable in headless/desktop
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          } catch {
-            const canvas = document.createElement('canvas');
-            canvas.width = 1280;
-            canvas.height = 720;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.fillStyle = '#0F172A';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-              ctx.fillStyle = '#818CF8';
-              ctx.font = 'bold 42px sans-serif';
-              ctx.fillText(name || 'Live Audio Studio', 72, 340);
-              ctx.fillStyle = '#94A3B8';
-              ctx.font = '24px sans-serif';
-              ctx.fillText(`Host: ${hostName || authUserRef.current?.displayName || 'Creator'}`, 72, 395);
-            }
-            stream = canvas.captureStream(15);
-            notify('No camera/mic hardware detected — broadcasting with Studio Canvas feed.', 'info');
-          }
+        setStreamError(null);
+        let stream = localBroadcasterStreamRef.current;
+        let kind = captureKindLabel;
+        if (!stream || stream.getTracks().every(t => t.readyState === 'ended')) {
+          const acquired = await acquireStudioBroadcastStream({
+            sourceMode: streamSourceMode,
+            videoDeviceId: selectedVideoDeviceId,
+            audioDeviceId: selectedAudioDeviceId,
+            labelName: name || 'Live Stage',
+            labelHost: hostName || authUserRef.current?.displayName || 'Creator',
+            onFallbackNotice: msg => notify(msg, 'info'),
+          });
+          await refreshMediaDevices();
+          canvasCleanupRef.current = acquired.cleanupCanvas;
+          stream = acquired.stream;
+          kind = acquired.kind;
         }
+
         localBroadcasterStreamRef.current = stream;
         cameraTrackRef.current = stream.getVideoTracks()[0] || null;
         setLocalBroadcasterStream(stream);
+        setCaptureKindLabel(kind);
+        setIsPreviewingCamera(false);
         setBroadcasterMicMuted(false);
-        setBroadcasterScreenSharing(false);
+        setBroadcasterScreenSharing(kind === 'screen-share');
         setIsBroadcasting(true);
         socketRef.current?.emit('start-stream', {
           channelId,
@@ -1125,25 +1708,35 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         notify('Could not access camera or microphone for broadcast.', 'error');
       }
     },
-    [hasCreatorProfile, openAuthModal, notify]
+    [
+      hasCreatorProfile,
+      openAuthModal,
+      captureKindLabel,
+      streamSourceMode,
+      selectedVideoDeviceId,
+      selectedAudioDeviceId,
+      notify,
+      refreshMediaDevices,
+    ]
   );
 
   const stopLiveBroadcast = useCallback(() => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      toggleRecording().catch(() => {});
+    }
     const chId = activeChannel?.id || 'main-stage';
     socketRef.current?.emit('stop-stream', { channelId: chId });
-    broadcasterPeersRef.current.forEach(p => p.close());
+    broadcasterPeersRef.current.forEach(p => {
+      pendingIceCandidatesRef.current.delete(p);
+      p.close();
+    });
     broadcasterPeersRef.current.clear();
-    if (localBroadcasterStreamRef.current) {
-      localBroadcasterStreamRef.current.getTracks().forEach(t => t.stop());
-      localBroadcasterStreamRef.current = null;
-    }
-    cameraTrackRef.current = null;
-    setLocalBroadcasterStream(null);
+    setBroadcasterPeerCount(0);
+    releaseLocalBroadcasterMedia();
     setIsBroadcasting(false);
-    setBroadcasterScreenSharing(false);
     setIsRecording(false);
     notify('Broadcast ended.', 'info');
-  }, [activeChannel?.id, notify]);
+  }, [activeChannel?.id, releaseLocalBroadcasterMedia, notify, toggleRecording]);
 
   const toggleBroadcasterMic = useCallback(() => {
     const stream = localBroadcasterStreamRef.current;
@@ -1165,62 +1758,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [broadcasterMicMuted, activeChannel]);
 
   const toggleScreenShare = useCallback(async () => {
-    const stream = localBroadcasterStreamRef.current;
-    if (!stream) return;
+    if (!localBroadcasterStreamRef.current) return;
     if (!broadcasterScreenSharing) {
-      try {
-        const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-        const screenTrack = displayStream.getVideoTracks()[0];
-        if (!screenTrack) return;
-        for (const pc of broadcasterPeersRef.current.values()) {
-          const sender = pc.getSenders().find(s => s.track?.kind === 'video');
-          if (sender) await sender.replaceTrack(screenTrack);
-        }
-        screenTrack.onended = () => {
-          setBroadcasterScreenSharing(false);
-          if (cameraTrackRef.current) {
-            for (const pc of broadcasterPeersRef.current.values()) {
-              const sender = pc.getSenders().find(s => s.track?.kind === 'video');
-              sender?.replaceTrack(cameraTrackRef.current).catch(() => {});
-            }
-          }
-        };
-        setBroadcasterScreenSharing(true);
-        notify('Screen share active.', 'success');
-      } catch {
-        notify('Screen share cancelled.', 'info');
-      }
+      await applyCaptureSourceChange('screen');
     } else {
-      if (cameraTrackRef.current) {
-        for (const pc of broadcasterPeersRef.current.values()) {
-          const sender = pc.getSenders().find(s => s.track?.kind === 'video');
-          if (sender) await sender.replaceTrack(cameraTrackRef.current);
-        }
-      }
-      setBroadcasterScreenSharing(false);
+      await applyCaptureSourceChange('camera');
     }
-  }, [broadcasterScreenSharing, notify]);
-
-  const toggleRecording = useCallback(async () => {
-    if (!authTokenRef.current || !socketRef.current?.id) return;
-    const nextAction = isRecording ? 'stop' : 'start';
-    try {
-      const res = await fetch('/api/broadcast/recording', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authTokenRef.current}`,
-        },
-        body: JSON.stringify({ action: nextAction, socketId: socketRef.current.id }),
-      });
-      if (res.ok) {
-        setIsRecording(!isRecording);
-        notify(!isRecording ? 'Server recording started.' : 'Recording saved.', 'success');
-      }
-    } catch {
-      notify('Recording toggle failed.', 'error');
-    }
-  }, [isRecording, notify]);
+  }, [broadcasterScreenSharing, applyCaptureSourceChange]);
 
   const updateChannelSettings = useCallback((channelId: string, settings: Record<string, unknown>) => {
     socketRef.current?.emit('channel:update-settings', { channelId, ...settings });
@@ -1286,7 +1830,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
-  // Guest Mode controls
   const joinAsGuest = useCallback(
     async (mode: 'video' | 'audio') => {
       try {
@@ -1324,7 +1867,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       localGuestStreamRef.current = null;
       setLocalGuestStream(null);
     }
-    guestOutgoingPeersRef.current.forEach(p => p.close());
+    guestOutgoingPeersRef.current.forEach(p => {
+      pendingIceCandidatesRef.current.delete(p);
+      p.close();
+    });
     guestOutgoingPeersRef.current.clear();
     setGuestJoined(false);
     socketRef.current?.emit('guest:leave', { channelId: activeChannelIdRef.current });
@@ -1352,15 +1898,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const refreshAdminData = useCallback(async () => {
-    if (!authTokenRef.current) return;
+    if (!authTokenRef.current && !authUserRef.current) return;
     try {
       const [statsRes, sessRes] = await Promise.all([
-        fetch('/api/analytics/platform-stats', {
-          headers: { Authorization: `Bearer ${authTokenRef.current}` },
-        }),
-        fetch('/api/broadcast/sessions', {
-          headers: { Authorization: `Bearer ${authTokenRef.current}` },
-        }),
+        fetch('/api/analytics/platform-stats', { credentials: 'include', headers: actorHeaders() }),
+        fetch('/api/broadcast/sessions', { credentials: 'include', headers: actorHeaders() }),
       ]);
       if (statsRes.ok) setPlatformStats(await statsRes.json());
       if (sessRes.ok) {
@@ -1370,64 +1912,85 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {
       // Ignore refresh failure
     }
-  }, []);
+  }, [actorHeaders]);
 
   const performAdminAction = useCallback((action: 'kick' | 'promote', targetId: string) => {
     socketRef.current?.emit('adminAction', { action, targetId });
   }, []);
 
-  // Podcast Playback & Features
+  // Real HTML5 Podcast Playback
   const selectEpisode = useCallback((ep: PodcastEpisode & { likedByMe?: boolean }) => {
     setSelectedEpisodeId(ep.id);
     setPodcastPositionSec(0);
+    setPodcastDurationOverrideSec(null);
   }, []);
 
   const togglePodcastPlayback = useCallback(
-    (episode?: PodcastEpisode & { likedByMe?: boolean }) => {
+    async (episode?: PodcastEpisode & { likedByMe?: boolean }) => {
       const target = episode || selectedEpisode;
       if (!target) return;
+      const player = getAudioPlayer();
 
       if (episode && episode.id !== selectedEpisodeId) {
         setSelectedEpisodeId(episode.id);
         setPodcastPositionSec(0);
-        setIsPodcastPlaying(true);
-        startSynthAudio(podcastVolume);
-        fetch(`/api/podcasts/${encodeURIComponent(episode.id)}/play`, { method: 'POST' }).catch(() => {});
-        podcastTimerRef.current = window.setInterval(() => {
-          setPodcastPositionSec(prev => (prev + 1 >= target.durationSeconds ? 0 : prev + 1));
-        }, 1000);
+        setPodcastDurationOverrideSec(null);
+        if (!episode.audioUrl) {
+          setIsPodcastPlaying(false);
+          player.stop();
+          notify('This episode has show notes only (no audio file attached yet).', 'info');
+          return;
+        }
+        const started = await player.play(episode.audioUrl, podcastVolume, 0);
+        setIsPodcastPlaying(started);
+        if (started) {
+          fetch(`/api/podcasts/${encodeURIComponent(episode.id)}/play`, {
+            method: 'POST',
+            credentials: 'include',
+          }).catch(() => {});
+        }
         return;
       }
 
       if (isPodcastPlaying) {
         setIsPodcastPlaying(false);
-        stopSynthAudio();
+        player.pause();
       } else {
-        setIsPodcastPlaying(true);
-        startSynthAudio(podcastVolume);
-        fetch(`/api/podcasts/${encodeURIComponent(target.id)}/play`, { method: 'POST' }).catch(() => {});
-        podcastTimerRef.current = window.setInterval(() => {
-          setPodcastPositionSec(prev => (prev + 1 >= target.durationSeconds ? 0 : prev + 1));
-        }, 1000);
+        if (!target.audioUrl) {
+          notify('Attach or record an audio track to play this episode.', 'info');
+          return;
+        }
+        const started = await player.play(target.audioUrl, podcastVolume, podcastPositionSec);
+        setIsPodcastPlaying(started);
+        if (started) {
+          fetch(`/api/podcasts/${encodeURIComponent(target.id)}/play`, {
+            method: 'POST',
+            credentials: 'include',
+          }).catch(() => {});
+        }
       }
     },
-    [selectedEpisode, selectedEpisodeId, isPodcastPlaying, podcastVolume, startSynthAudio, stopSynthAudio]
+    [selectedEpisode, selectedEpisodeId, isPodcastPlaying, podcastVolume, podcastPositionSec, getAudioPlayer, notify]
   );
 
-  const seekPodcast = useCallback((sec: number) => {
-    setPodcastPositionSec(Math.max(0, Math.floor(sec)));
-  }, []);
+  const seekPodcast = useCallback(
+    (sec: number) => {
+      const clamped = Math.max(0, Math.floor(sec));
+      setPodcastPositionSec(clamped);
+      getAudioPlayer().seek(clamped);
+    },
+    [getAudioPlayer]
+  );
 
   const toggleLikeEpisode = useCallback(
     async (episodeId: string) => {
       try {
         const res = await fetch(`/api/podcasts/${encodeURIComponent(episodeId)}/like`, {
           method: 'POST',
+          credentials: 'include',
           headers: actorHeaders(),
         });
-        if (res.ok) {
-          await fetchPodcasts();
-        }
+        if (res.ok) await fetchPodcasts();
       } catch {
         notify('Could not update like right now.', 'error');
       }
@@ -1442,10 +2005,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch(`/api/podcasts/${encodeURIComponent(episodeId)}/comments`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...actorHeaders(),
-          },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ text: clean }),
         });
         const data = await res.json();
@@ -1469,10 +2030,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch('/api/playlists', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...actorHeaders(),
-          },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ name, episodeId: initialEpisodeId }),
         });
         const data = await res.json();
@@ -1496,10 +2055,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch(`/api/playlists/${encodeURIComponent(playlistId)}/episodes`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...actorHeaders(),
-          },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ episodeId }),
         });
         const data = await res.json();
@@ -1521,15 +2078,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch(`/api/playlists/${encodeURIComponent(playlistId)}`, {
           method: 'DELETE',
+          credentials: 'include',
           headers: actorHeaders(),
         });
         if (!res.ok) {
           notify('Could not delete playlist.', 'error');
           return;
         }
-        if (activePlaylistId === playlistId) {
-          setActivePlaylistId('all');
-        }
+        if (activePlaylistId === playlistId) setActivePlaylistId('all');
         await fetchPodcasts();
         notify('Playlist deleted.', 'info');
       } catch {
@@ -1541,17 +2097,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const publishPodcastEpisode = useCallback(
     async (payload: AddPodcastPayload) => {
-      if (!authTokenRef.current) {
+      if (!authTokenRef.current && !authUserRef.current) {
         openAuthModal('login', 'Sign in with your profile to publish new podcast episodes.');
         return false;
       }
       try {
         const res = await fetch('/api/podcasts', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authTokenRef.current}`,
-          },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify(payload),
         });
         const data = await res.json();
@@ -1569,7 +2123,37 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return false;
       }
     },
-    [openAuthModal, fetchPodcasts, notify]
+    [openAuthModal, actorHeaders, fetchPodcasts, notify]
+  );
+
+  const importPodcastRssFeed = useCallback(
+    async (feedUrl: string, topic: PodcastEpisode['topic']) => {
+      if (!authTokenRef.current && !authUserRef.current) {
+        openAuthModal('login', 'Sign in with a creator profile to import RSS podcast feeds.');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/podcasts/import-rss', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+          body: JSON.stringify({ feedUrl, topic }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          notify(data.error || 'Could not import RSS feed.', 'error');
+          return false;
+        }
+        await fetchPodcasts();
+        if (data.episodes?.[0]?.id) setSelectedEpisodeId(data.episodes[0].id);
+        notify(`Imported ${data.importedCount} real episode(s) from RSS feed.`, 'success');
+        return true;
+      } catch {
+        notify('Failed to import RSS feed.', 'error');
+        return false;
+      }
+    },
+    [openAuthModal, actorHeaders, fetchPodcasts, notify]
   );
 
   const cuePodcastToChannel = useCallback(
@@ -1588,118 +2172,261 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [hasCreatorProfile, openAuthModal, notify]
   );
 
-  const value: StudioContextValue = {
-    viewMode,
-    viewerSubTab,
-    setViewerSubTab,
-    drawerOpen,
-    setDrawerOpen,
-    activeTopicFilter,
-    setActiveTopicFilter,
-    setRole,
-    socketId,
-    connected,
-    channels,
-    activeChannelId,
-    activeChannel,
-    participants,
-    connectedUsers,
-    messages,
-    typingUser,
-    floatingReactions,
-    preferredMediaChannel,
-    setPreferredMediaChannel,
-    localBroadcasterStream,
-    remoteStageStream,
-    multiviewStreams,
-    guestStreams,
-    localGuestStream,
-    viewerAudioLevel,
-    setViewerAudioLevel,
-    stageMuted,
-    setStageMuted,
-    rttMs,
-    isBroadcasting,
-    broadcasterMicMuted,
-    broadcasterScreenSharing,
-    isRecording,
-    guestJoined,
-    guestMode,
-    guestMuted,
-    authToken,
-    authUser,
-    hasCreatorProfile,
-    authModalOpen,
-    authModalTab,
-    authReason,
-    openAuthModal,
-    closeAuthModal,
-    loginAccount,
-    registerAccount,
-    updateProfile,
-    logoutAccount,
-    profileModalOpen,
-    profileModalLoading,
-    inspectedProfile,
-    openUserProfile,
-    closeUserProfile,
-    joinChannel,
-    subscribeChannelMedia,
-    createDynamicChannel,
-    deleteDynamicChannel,
-    startLiveBroadcast,
-    stopLiveBroadcast,
-    toggleBroadcasterMic,
-    toggleScreenShare,
-    toggleRecording,
-    updateChannelSettings,
-    sendChatMessage,
-    emitTyping,
-    pinMessage,
-    sendReaction,
-    createPoll,
-    submitVote,
-    closePoll,
-    joinAsGuest,
-    leaveGuestMode,
-    toggleGuestMute,
-    removeGuestAsHost,
-    platformStats,
-    sessions,
-    refreshAdminData,
-    performAdminAction,
-    episodes,
-    playlists,
-    podcastSummary,
-    podcastSearch,
-    setPodcastSearch,
-    podcastTopic,
-    setPodcastTopic,
-    podcastSort,
-    setPodcastSort,
-    activePlaylistId,
-    setActivePlaylistId,
-    selectedEpisode,
-    selectEpisode,
-    isPodcastPlaying,
-    podcastPositionSec,
-    podcastVolume,
-    setPodcastVolume,
-    togglePodcastPlayback,
-    seekPodcast,
-    toggleLikeEpisode,
-    addEpisodeComment,
-    createPlaylist,
-    toggleEpisodeInPlaylist,
-    deletePlaylist,
-    publishPodcastEpisode,
-    cuePodcastToChannel,
-    addPodcastModalOpen,
-    setAddPodcastModalOpen,
-    toasts,
-    notify,
-    dismissToast,
-  };
+  const value = useMemo<StudioContextValue>(
+    () => ({
+      viewMode,
+      viewerSubTab,
+      setViewerSubTab,
+      drawerOpen,
+      setDrawerOpen,
+      activeTopicFilter,
+      setActiveTopicFilter,
+      setRole,
+      socketId,
+      connected,
+      channels,
+      activeChannelId,
+      activeChannel,
+      participants,
+      connectedUsers,
+      messages,
+      typingUser,
+      floatingReactions,
+      preferredMediaChannel,
+      setPreferredMediaChannel,
+      localBroadcasterStream,
+      remoteStageStream,
+      effectiveStageStream,
+      isSelfBroadcastingActiveChannel,
+      multiviewStreams,
+      guestStreams,
+      localGuestStream,
+      viewerAudioLevel,
+      setViewerAudioLevel,
+      stageMuted,
+      setStageMuted,
+      rttMs,
+      isBroadcasting,
+      isPreviewingCamera,
+      broadcasterMicMuted,
+      broadcasterScreenSharing,
+      isRecording,
+      lastRecordingUrl,
+      streamSourceMode,
+      setStreamSourceMode,
+      videoDevices,
+      audioDevices,
+      selectedVideoDeviceId,
+      setSelectedVideoDeviceId,
+      selectedAudioDeviceId,
+      setSelectedAudioDeviceId,
+      refreshMediaDevices,
+      previewBroadcasterCamera,
+      stopBroadcasterPreview,
+      applyCaptureSourceChange,
+      reconnectViewerStream,
+      streamDiagnostics,
+      guestJoined,
+      guestMode,
+      guestMuted,
+      authReady,
+      authToken,
+      authUser,
+      hasCreatorProfile,
+      authModalOpen,
+      authModalTab,
+      authReason,
+      openAuthModal,
+      closeAuthModal,
+      loginAccount,
+      registerAccount,
+      updateProfile,
+      logoutAccount,
+      profileModalOpen,
+      profileModalLoading,
+      inspectedProfile,
+      openUserProfile,
+      closeUserProfile,
+      joinChannel,
+      subscribeChannelMedia,
+      createDynamicChannel,
+      deleteDynamicChannel,
+      startLiveBroadcast,
+      stopLiveBroadcast,
+      toggleBroadcasterMic,
+      toggleScreenShare,
+      toggleRecording,
+      updateChannelSettings,
+      sendChatMessage,
+      emitTyping,
+      pinMessage,
+      sendReaction,
+      createPoll,
+      submitVote,
+      closePoll,
+      joinAsGuest,
+      leaveGuestMode,
+      toggleGuestMute,
+      removeGuestAsHost,
+      platformStats,
+      sessions,
+      refreshAdminData,
+      performAdminAction,
+      episodes,
+      playlists,
+      podcastSummary,
+      podcastSearch,
+      setPodcastSearch,
+      podcastTopic,
+      setPodcastTopic,
+      podcastSort,
+      setPodcastSort,
+      activePlaylistId,
+      setActivePlaylistId,
+      selectedEpisode,
+      selectEpisode,
+      isPodcastPlaying,
+      podcastPositionSec,
+      podcastDurationOverrideSec,
+      podcastVolume,
+      setPodcastVolume,
+      togglePodcastPlayback,
+      seekPodcast,
+      toggleLikeEpisode,
+      addEpisodeComment,
+      createPlaylist,
+      toggleEpisodeInPlaylist,
+      deletePlaylist,
+      publishPodcastEpisode,
+      importPodcastRssFeed,
+      uploadStudioMedia,
+      cuePodcastToChannel,
+      addPodcastModalOpen,
+      setAddPodcastModalOpen,
+      toasts,
+      notify,
+      dismissToast,
+    }),
+    [
+      viewMode,
+      viewerSubTab,
+      drawerOpen,
+      activeTopicFilter,
+      setRole,
+      socketId,
+      connected,
+      channels,
+      activeChannelId,
+      activeChannel,
+      participants,
+      connectedUsers,
+      messages,
+      typingUser,
+      floatingReactions,
+      preferredMediaChannel,
+      localBroadcasterStream,
+      remoteStageStream,
+      effectiveStageStream,
+      isSelfBroadcastingActiveChannel,
+      multiviewStreams,
+      guestStreams,
+      localGuestStream,
+      viewerAudioLevel,
+      stageMuted,
+      rttMs,
+      isBroadcasting,
+      isPreviewingCamera,
+      broadcasterMicMuted,
+      broadcasterScreenSharing,
+      isRecording,
+      lastRecordingUrl,
+      streamSourceMode,
+      videoDevices,
+      audioDevices,
+      selectedVideoDeviceId,
+      selectedAudioDeviceId,
+      refreshMediaDevices,
+      previewBroadcasterCamera,
+      stopBroadcasterPreview,
+      applyCaptureSourceChange,
+      reconnectViewerStream,
+      streamDiagnostics,
+      guestJoined,
+      guestMode,
+      guestMuted,
+      authReady,
+      authToken,
+      authUser,
+      hasCreatorProfile,
+      authModalOpen,
+      authModalTab,
+      authReason,
+      openAuthModal,
+      closeAuthModal,
+      loginAccount,
+      registerAccount,
+      updateProfile,
+      logoutAccount,
+      profileModalOpen,
+      profileModalLoading,
+      inspectedProfile,
+      openUserProfile,
+      closeUserProfile,
+      joinChannel,
+      subscribeChannelMedia,
+      createDynamicChannel,
+      deleteDynamicChannel,
+      startLiveBroadcast,
+      stopLiveBroadcast,
+      toggleBroadcasterMic,
+      toggleScreenShare,
+      toggleRecording,
+      updateChannelSettings,
+      sendChatMessage,
+      emitTyping,
+      pinMessage,
+      sendReaction,
+      createPoll,
+      submitVote,
+      closePoll,
+      joinAsGuest,
+      leaveGuestMode,
+      toggleGuestMute,
+      removeGuestAsHost,
+      platformStats,
+      sessions,
+      refreshAdminData,
+      performAdminAction,
+      episodes,
+      playlists,
+      podcastSummary,
+      podcastSearch,
+      podcastTopic,
+      podcastSort,
+      activePlaylistId,
+      selectedEpisode,
+      selectEpisode,
+      isPodcastPlaying,
+      podcastPositionSec,
+      podcastDurationOverrideSec,
+      podcastVolume,
+      togglePodcastPlayback,
+      seekPodcast,
+      toggleLikeEpisode,
+      addEpisodeComment,
+      createPlaylist,
+      toggleEpisodeInPlaylist,
+      deletePlaylist,
+      publishPodcastEpisode,
+      importPodcastRssFeed,
+      uploadStudioMedia,
+      cuePodcastToChannel,
+      addPodcastModalOpen,
+      toasts,
+      notify,
+      dismissToast,
+    ]
+  );
 
   return <StudioContext.Provider value={value}>{children}</StudioContext.Provider>;
 };
