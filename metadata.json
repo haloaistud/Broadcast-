@@ -1,0 +1,12 @@
+{
+  "name": "Superstar Broadcast Hub",
+  "description": "A WebRTC-powered live streaming platform with real-time chat functionality.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "prompt": "",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
