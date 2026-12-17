@@ -3,6 +3,7 @@ import type {
   BroadcastSession,
   ChannelGuest,
   ChatMessage,
+  LinkedGoogleChatSpace,
   PodcastComment,
   PodcastEpisode,
   PodcastPlaylist,
@@ -17,6 +18,7 @@ export type {
   BroadcastSession,
   ChannelGuest,
   ChatMessage,
+  LinkedGoogleChatSpace,
   PodcastComment,
   PodcastEpisode,
   PodcastPlaylist,
@@ -41,11 +43,13 @@ export interface BroadcastChannelRecord {
   audioChannels: { hostMic: number; micMuted: boolean };
   themeColor: string;
   viewerIds: Set<string>;
+  peakViewers: number;
   guests: Map<string, ChannelGuest>;
   reactionCount: number;
   chatHistory: ChatMessage[];
   pinnedMessage: ChatMessage | null;
   activePoll: Poll | null;
+  googleChatSpace: LinkedGoogleChatSpace | null;
 }
 
 export interface UserAccount {
@@ -60,6 +64,7 @@ export interface UserAccount {
   avatarColor: string;
   links: ProfileLinks;
   profileCompleted: boolean;
+  isAdmin?: boolean;
   createdAt: string;
 }
 

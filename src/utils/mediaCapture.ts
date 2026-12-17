@@ -121,8 +121,17 @@ export async function acquireStudioBroadcastStream(opts: {
   labelName: string;
   labelHost: string;
   onFallbackNotice?: (msg: string) => void;
+  onScreenTrackEnded?: () => void;
 }): Promise<{ stream: MediaStream; kind: string; cleanupCanvas: (() => void) | null }> {
-  const { sourceMode, videoDeviceId, audioDeviceId, labelName, labelHost, onFallbackNotice } = opts;
+  const {
+    sourceMode,
+    videoDeviceId,
+    audioDeviceId,
+    labelName,
+    labelHost,
+    onFallbackNotice,
+    onScreenTrackEnded,
+  } = opts;
 
   if (sourceMode === 'canvas') {
     const res = createAnimatedStudioCanvasStream(labelName, labelHost);
@@ -135,6 +144,16 @@ export async function acquireStudioBroadcastStream(opts: {
         video: { frameRate: { ideal: 30 } },
         audio: true,
       });
+      const screenVideoTrack = displayStream.getVideoTracks()[0];
+      if (screenVideoTrack && onScreenTrackEnded) {
+        screenVideoTrack.addEventListener(
+          'ended',
+          () => {
+            onScreenTrackEnded();
+          },
+          { once: true }
+        );
+      }
       try {
         const micStream = await navigator.mediaDevices.getUserMedia({
           audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,

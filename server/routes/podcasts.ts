@@ -113,6 +113,10 @@ async function fetchFeedXmlSafely(initialUrl: string): Promise<{ xml: string; fi
   throw new Error('Too many redirects while fetching RSS feed.');
 }
 
+const uploadWindowByUser = new Map<string, number[]>();
+const UPLOAD_RATE_LIMIT_MAX = 25;
+const UPLOAD_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+
 export function createPodcastsRouter(io: Server): Router {
   const router = Router();
 
@@ -121,19 +125,39 @@ export function createPodcastsRouter(io: Server): Router {
     '/media/upload',
     requireCreatorProfile,
     express.raw({
-      type: ['audio/*', 'video/webm', 'application/ogg', 'application/octet-stream'],
+      type: ['audio/*', 'video/webm', 'application/ogg'],
       limit: '25mb',
     }),
     (req: Request, res: Response) => {
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-        res.status(400).json({ error: 'Audio or video recording payload is empty.' });
+      const authUser = (req as any).authUser as UserAccount | undefined;
+      const actorKey = authUser?.id || req.ip || 'anon';
+      const now = Date.now();
+      const recent = (uploadWindowByUser.get(actorKey) || []).filter(
+        ts => now - ts < UPLOAD_RATE_LIMIT_WINDOW_MS
+      );
+      if (recent.length >= UPLOAD_RATE_LIMIT_MAX) {
+        res.status(429).json({ error: 'Upload rate limit exceeded. Please try again later.' });
         return;
       }
+
       const rawContentType = String(req.headers['content-type'] || '')
         .split(';')[0]
         .trim()
         .toLowerCase();
-      const ext = ALLOWED_MEDIA_MIME[rawContentType] || 'webm';
+      const ext = ALLOWED_MEDIA_MIME[rawContentType];
+      if (!ext) {
+        res.status(415).json({ error: 'Unsupported media Content-Type.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Audio or video recording payload is empty.' });
+        return;
+      }
+
+      recent.push(now);
+      uploadWindowByUser.set(actorKey, recent);
+
       const filename = `rec-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
       const targetPath = resolveConfinedMediaPath(MEDIA_DIR, filename);
       if (!targetPath) {
@@ -145,7 +169,7 @@ export function createPodcastsRouter(io: Server): Router {
         url: `/api/media/${encodeURIComponent(filename)}`,
         filename,
         size: req.body.length,
-        mimeType: rawContentType || 'audio/webm',
+        mimeType: rawContentType,
       });
     }
   );
@@ -281,17 +305,24 @@ export function createPodcastsRouter(io: Server): Router {
       const showAuthor =
         $('channel > itunes\\:author').first().text().trim().slice(0, 50) ||
         $('channel > author').first().text().trim().slice(0, 50) ||
+        $('feed > author > name').first().text().trim().slice(0, 50) ||
         showTitle;
       const channelCoverRaw =
         $('channel > itunes\\:image').attr('href') ||
         $('channel > image > url').first().text().trim() ||
+        $('feed > logo').first().text().trim() ||
+        $('feed > icon').first().text().trim() ||
         '';
       const channelCover =
         sanitizeHttpUrl(channelCoverRaw) || '/images/podcast_founders_desk_1796120451161.jpg';
 
-      const items = $('channel > item').toArray().slice(0, limit);
+      const rssItems = $('channel > item').toArray().slice(0, limit);
+      const atomEntries = rssItems.length === 0 ? $('feed > entry').toArray().slice(0, limit) : [];
+      const items = rssItems.length > 0 ? rssItems : atomEntries;
+      const isAtom = rssItems.length === 0 && atomEntries.length > 0;
+
       if (items.length === 0) {
-        res.status(400).json({ error: 'No playable podcast items found in that RSS feed.' });
+        res.status(400).json({ error: 'No playable podcast items found in that RSS/Atom feed.' });
         return;
       }
 
@@ -304,7 +335,16 @@ export function createPodcastsRouter(io: Server): Router {
       for (const node of items) {
         const el = $(node);
         const title = el.find('title').first().text().trim().slice(0, 140);
-        const enclosureUrl = sanitizeHttpUrl(el.find('enclosure').attr('url'));
+        const enclosureAttr = isAtom
+          ? el.find('link[rel="enclosure"]').attr('href') ||
+            el
+              .find('link')
+              .toArray()
+              .map(lnk => $(lnk))
+              .find(lnk => (lnk.attr('type') || '').startsWith('audio/'))
+              ?.attr('href')
+          : el.find('enclosure').attr('url');
+        const enclosureUrl = sanitizeHttpUrl(enclosureAttr);
         if (!title || !enclosureUrl) continue;
 
         if (podcastEpisodes.some(existing => existing.audioUrl === enclosureUrl)) {
@@ -312,22 +352,27 @@ export function createPodcastsRouter(io: Server): Router {
         }
 
         nextNumber += 1;
-        const pubRaw = el.find('pubDate').first().text().trim();
+        const pubRaw = isAtom
+          ? el.find('published').first().text().trim() || el.find('updated').first().text().trim()
+          : el.find('pubDate').first().text().trim();
         const pubDate = pubRaw ? new Date(pubRaw) : new Date();
         const publishedAt = Number.isNaN(pubDate.getTime())
           ? new Date().toISOString().split('T')[0]
           : pubDate.toISOString().split('T')[0];
 
-        const rawDesc =
-          el.find('itunes\\:summary').first().text().trim() ||
-          el.find('description').first().text().trim() ||
-          '';
+        const rawDesc = isAtom
+          ? el.find('summary').first().text().trim() || el.find('content').first().text().trim()
+          : el.find('itunes\\:summary').first().text().trim() ||
+            el.find('description').first().text().trim() ||
+            '';
         const cleanSummary = stripHtmlTags(rawDesc).slice(0, 320);
         const durationRaw = el.find('itunes\\:duration').first().text().trim();
         const itemCover =
           sanitizeHttpUrl(el.find('itunes\\:image').attr('href')) || channelCover;
         const itemHost =
-          el.find('itunes\\:author').first().text().trim().slice(0, 50) || showAuthor;
+          el.find('itunes\\:author').first().text().trim().slice(0, 50) ||
+          el.find('author > name').first().text().trim().slice(0, 50) ||
+          showAuthor;
 
         const episode = normalizePodcastEpisode({
           id: `rss-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
@@ -335,7 +380,7 @@ export function createPodcastsRouter(io: Server): Router {
           showName: showTitle,
           title,
           host: itemHost,
-          guest: 'RSS Feed Episode',
+          guest: isAtom ? 'Atom Feed Episode' : 'RSS Feed Episode',
           topic,
           publishedAt,
           durationSeconds: parseDurationToSeconds(durationRaw),
@@ -344,7 +389,7 @@ export function createPodcastsRouter(io: Server): Router {
           likedBy: [],
           comments: [],
           coverUrl: itemCover,
-          summary: cleanSummary || `Imported from ${showTitle} RSS feed.`,
+          summary: cleanSummary || `Imported from ${showTitle} feed.`,
           chapters: [{ timeSec: 0, label: 'Start Episode' }],
           transcriptExcerpt: cleanSummary.slice(0, 220) || `Streaming audio directly from ${showTitle}.`,
           audioUrl: enclosureUrl,

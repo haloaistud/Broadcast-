@@ -8,6 +8,7 @@ import { AuthProfileModal } from './components/AuthProfileModal';
 import { PublicProfileModal } from './components/PublicProfileModal';
 import { AddPodcastModal } from './components/AddPodcastModal';
 import { ToastContainer } from './components/ToastContainer';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 const MultiviewGrid = lazy(() =>
   import('./components/MultiviewGrid').then((m) => ({ default: m.MultiviewGrid }))
@@ -100,11 +101,13 @@ const StudioShell: React.FC = () => {
 
 export const App: React.FC = () => {
   return (
-    <MotionConfig reducedMotion="user">
-      <StudioProvider>
-        <StudioShell />
-      </StudioProvider>
-    </MotionConfig>
+    <ErrorBoundary>
+      <MotionConfig reducedMotion="user">
+        <StudioProvider>
+          <StudioShell />
+        </StudioProvider>
+      </MotionConfig>
+    </ErrorBoundary>
   );
 };
 

@@ -53,6 +53,15 @@ export interface ProfileLinks {
   youtube?: string;
 }
 
+export interface LoginEventRecord {
+  id: string;
+  uid: string;
+  provider: string;
+  rememberMe: boolean;
+  userAgent: string;
+  loggedInAt: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -63,6 +72,11 @@ export interface AuthUser {
   avatarColor: string;
   links: ProfileLinks;
   profileCompleted: boolean;
+  isAdmin?: boolean;
+  provider?: string;
+  rememberMe?: boolean;
+  loginCount?: number;
+  lastLoginAt?: string;
   createdAt: string;
 }
 
@@ -115,6 +129,11 @@ export interface ChannelGuest {
   joinedAt: number;
 }
 
+export interface LinkedGoogleChatSpace {
+  name: string;
+  displayName: string;
+}
+
 export interface BroadcastChannelState {
   id: string;
   name: string;
@@ -134,6 +153,7 @@ export interface BroadcastChannelState {
   reactionCount: number;
   pinnedMessage: ChatMessage | null;
   activePoll: Poll | null;
+  googleChatSpace?: LinkedGoogleChatSpace | null;
 }
 
 export interface RoomParticipant {

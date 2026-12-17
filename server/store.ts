@@ -8,6 +8,7 @@ import type {
   BroadcastChannelState,
   BroadcastSession,
   ChannelGuest,
+  LinkedGoogleChatSpace,
   PodcastEpisode,
   PodcastPlaylist,
   PublicUserProfile,
@@ -20,14 +21,13 @@ import {
   SESSION_TTL_MS,
   verifyCookieMutationOrigin,
 } from './security';
+import { verifyFirebaseIdToken } from './firebaseAdmin';
 
 export const DATA_DIR =
   process.env.DATA_DIR ||
   (process.env.VERCEL ? '/tmp/superstar-hub-data' : path.join(process.cwd(), '.data'));
 
 export const MEDIA_DIR = path.join(DATA_DIR, 'media');
-const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
-const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const PODCASTS_FILE = path.join(DATA_DIR, 'podcasts.json');
 const PLAYLISTS_FILE = path.join(DATA_DIR, 'playlists.json');
 const CHANNELS_FILE = path.join(DATA_DIR, 'channels.json');
@@ -42,6 +42,8 @@ export let podcastEpisodes: PodcastEpisode[] = [];
 export let podcastPlaylists: PodcastPlaylist[] = [];
 export let broadcastSessions: BroadcastSession[] = [];
 
+const BOOTSTRAPPED_ADMIN_EMAIL = 'apollolenior@gmail.com';
+
 function ensureDataDirs() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -49,6 +51,34 @@ function ensureDataDirs() {
   if (!fs.existsSync(MEDIA_DIR)) {
     fs.mkdirSync(MEDIA_DIR, { recursive: true });
   }
+}
+
+function writeJsonAtomic(filePath: string, payload: unknown) {
+  ensureDataDirs();
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
+const GOOGLE_CHAT_SPACE_NAME_RE = /^spaces\/[a-zA-Z0-9_-]{1,128}$/;
+
+export function sanitizeGoogleChatSpace(raw: unknown): LinkedGoogleChatSpace | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as { name?: unknown; displayName?: unknown };
+  const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+  if (!GOOGLE_CHAT_SPACE_NAME_RE.test(name)) return null;
+  const rawDisplay = typeof candidate.displayName === 'string' ? candidate.displayName.trim() : '';
+  const displayName = (rawDisplay || name).slice(0, 128);
+  return { name, displayName };
 }
 
 export function createChannelRecord(
@@ -60,7 +90,8 @@ export function createChannelRecord(
   hostProfileId: string | null = null,
   themeColor = '#f59e0b',
   scene = 'Video Channel: Main Cam',
-  lowerThird?: { enabled: boolean; text: string }
+  lowerThird?: { enabled: boolean; text: string },
+  googleChatSpace: LinkedGoogleChatSpace | null = null
 ): BroadcastChannelRecord {
   return {
     id,
@@ -77,11 +108,13 @@ export function createChannelRecord(
     audioChannels: { hostMic: 80, micMuted: false },
     themeColor,
     viewerIds: new Set<string>(),
+    peakViewers: 0,
     guests: new Map<string, ChannelGuest>(),
     reactionCount: 0,
     chatHistory: [],
     pinnedMessage: null,
     activePoll: null,
+    googleChatSpace: sanitizeGoogleChatSpace(googleChatSpace),
   };
 }
 
@@ -135,45 +168,6 @@ export function normalizePodcastEpisode(ep: any): PodcastEpisode {
 export function loadAllStoredData() {
   ensureDataDirs();
 
-  // Users
-  try {
-    if (fs.existsSync(PROFILES_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(PROFILES_FILE, 'utf8'));
-      if (Array.isArray(parsed)) {
-        parsed.forEach((u: UserAccount) => {
-          if (u && u.id && u.email && u.passwordHash && u.salt) {
-            const normalized: UserAccount = {
-              ...u,
-              tagline: String(u.tagline || 'Creator on Superstar Hub').slice(0, 90),
-              links: sanitizeProfileLinks(u.links),
-            };
-            usersByEmail.set(normalized.email, normalized);
-            usersById.set(normalized.id, normalized);
-          }
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('Could not load stored profiles:', err);
-  }
-
-  // Sessions
-  try {
-    if (fs.existsSync(SESSIONS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
-      if (Array.isArray(parsed)) {
-        const now = Date.now();
-        parsed.forEach((s: AuthSession) => {
-          if (s && s.token && s.userId && s.expiresAt > now && usersById.has(s.userId)) {
-            sessionsByToken.set(s.token, s);
-          }
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('Could not load stored sessions:', err);
-  }
-
   // Channels (always include 1 neutral Main Channel + real saved dynamic channels, zero mock channels)
   channels.set('main-stage', createChannelRecord('main-stage', 'Main Channel', 'General', '', 'main', null));
   try {
@@ -181,7 +175,14 @@ export function loadAllStoredData() {
       const parsed = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8'));
       if (Array.isArray(parsed)) {
         parsed.forEach((ch: any) => {
-          if (ch && ch.id && ch.name && ch.id !== 'main-stage') {
+          if (ch && ch.id === 'main-stage') {
+            const main = channels.get('main-stage');
+            if (main && ch.googleChatSpace) {
+              main.googleChatSpace = sanitizeGoogleChatSpace(ch.googleChatSpace);
+            }
+            return;
+          }
+          if (ch && ch.id && ch.name) {
             channels.set(
               String(ch.id),
               createChannelRecord(
@@ -198,7 +199,8 @@ export function loadAllStoredData() {
                       enabled: Boolean(ch.lowerThird.enabled),
                       text: String(ch.lowerThird.text || '').slice(0, 120),
                     }
-                  : undefined
+                  : undefined,
+                sanitizeGoogleChatSpace(ch.googleChatSpace)
               )
             );
           }
@@ -247,30 +249,101 @@ export function loadAllStoredData() {
 }
 
 export function persistUsers() {
-  try {
-    ensureDataDirs();
-    fs.writeFileSync(PROFILES_FILE, JSON.stringify(Array.from(usersById.values()), null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Could not persist profiles:', err);
-  }
+  // User accounts and profiles are persisted in Firestore DB management (no PII written to local disk).
 }
 
 export function persistSessions() {
-  try {
-    ensureDataDirs();
-    const now = Date.now();
-    const active = Array.from(sessionsByToken.values()).filter(s => s.expiresAt > now);
-    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(active, null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Could not persist sessions:', err);
+  // Sessions are backed by Firebase Auth persistence and short-lived server runtime mappings.
+}
+
+export function upsertFirebaseRuntimeUser(params: {
+  uid: string;
+  email: string;
+  emailVerified?: boolean;
+  displayName?: string;
+  tagline?: string;
+  bio?: string;
+  favoriteTopic?: string;
+  avatarColor?: string;
+  links?: unknown;
+  profileCompleted?: boolean;
+}): UserAccount {
+  const existing = usersById.get(params.uid);
+  const email = String(params.email || existing?.email || '').trim().toLowerCase();
+  const adminEmail = String(process.env.ADMIN_EMAIL || BOOTSTRAPPED_ADMIN_EMAIL)
+    .trim()
+    .toLowerCase();
+  const isAdmin =
+    Boolean(params.emailVerified) &&
+    Boolean(email) &&
+    (email === BOOTSTRAPPED_ADMIN_EMAIL || email === adminEmail);
+
+  const fallbackName = String(
+    params.displayName || existing?.displayName || email.split('@')[0] || 'Creator'
+  )
+    .trim()
+    .slice(0, 40);
+
+  const user: UserAccount = {
+    id: params.uid,
+    email,
+    passwordHash: '',
+    salt: '',
+    displayName: fallbackName.length >= 2 ? fallbackName : 'Creator',
+    tagline:
+      String(params.tagline || existing?.tagline || 'Creator on Superstar Hub')
+        .trim()
+        .slice(0, 90) || 'Creator on Superstar Hub',
+    bio:
+      String(params.bio || existing?.bio || 'Creator and live audio host on Superstar Broadcast Hub.')
+        .trim()
+        .slice(0, 160) || 'Creator and live audio host on Superstar Broadcast Hub.',
+    favoriteTopic:
+      String(params.favoriteTopic || existing?.favoriteTopic || '#LiveMusic').trim() || '#LiveMusic',
+    avatarColor: /^#[0-9a-fA-F]{6}$/.test(String(params.avatarColor || existing?.avatarColor || ''))
+      ? String(params.avatarColor || existing?.avatarColor)
+      : '#6366f1',
+    links:
+      params.links !== undefined
+        ? sanitizeProfileLinks(params.links)
+        : existing?.links || {},
+    profileCompleted:
+      params.profileCompleted !== undefined
+        ? Boolean(params.profileCompleted)
+        : Boolean(existing?.profileCompleted ?? fallbackName.length >= 2),
+    isAdmin: existing?.isAdmin || isAdmin,
+    createdAt: existing?.createdAt || new Date().toISOString(),
+  };
+
+  usersById.set(user.id, user);
+  if (user.email) {
+    usersByEmail.set(user.email, user);
   }
+  return user;
+}
+
+export async function resolveAuthenticatedUserAsync(token?: string | null): Promise<UserAccount | null> {
+  if (!token || typeof token !== 'string') return null;
+  const sessionUser = getAuthenticatedUserFromToken(token);
+  if (sessionUser) return sessionUser;
+  if (token.includes('.')) {
+    const decoded = await verifyFirebaseIdToken(token);
+    if (decoded?.uid) {
+      return upsertFirebaseRuntimeUser({
+        uid: decoded.uid,
+        email: String(decoded.email || ''),
+        emailVerified: Boolean(decoded.email_verified),
+        displayName: typeof decoded.name === 'string' ? decoded.name : undefined,
+      });
+    }
+  }
+  return null;
 }
 
 export function persistChannels() {
   try {
-    ensureDataDirs();
-    const customOnly = Array.from(channels.values())
-      .filter(ch => ch.slotType === 'custom')
+    const serialized = Array.from(channels.values())
+      .filter(ch => ch.slotType === 'custom' || (ch.id === 'main-stage' && Boolean(ch.googleChatSpace)))
       .map(ch => ({
         id: ch.id,
         name: ch.name,
@@ -280,8 +353,9 @@ export function persistChannels() {
         themeColor: ch.themeColor,
         scene: ch.scene,
         lowerThird: ch.lowerThird,
+        googleChatSpace: ch.googleChatSpace || null,
       }));
-    fs.writeFileSync(CHANNELS_FILE, JSON.stringify(customOnly, null, 2), 'utf8');
+    writeJsonAtomic(CHANNELS_FILE, serialized);
   } catch (err) {
     console.warn('Could not persist channels:', err);
   }
@@ -289,8 +363,7 @@ export function persistChannels() {
 
 export function persistPodcasts() {
   try {
-    ensureDataDirs();
-    fs.writeFileSync(PODCASTS_FILE, JSON.stringify(podcastEpisodes, null, 2), 'utf8');
+    writeJsonAtomic(PODCASTS_FILE, podcastEpisodes);
   } catch (err) {
     console.warn('Could not persist podcasts:', err);
   }
@@ -298,8 +371,7 @@ export function persistPodcasts() {
 
 export function persistPlaylists() {
   try {
-    ensureDataDirs();
-    fs.writeFileSync(PLAYLISTS_FILE, JSON.stringify(podcastPlaylists, null, 2), 'utf8');
+    writeJsonAtomic(PLAYLISTS_FILE, podcastPlaylists);
   } catch (err) {
     console.warn('Could not persist playlists:', err);
   }
@@ -307,12 +379,7 @@ export function persistPlaylists() {
 
 export function persistBroadcastSessions() {
   try {
-    ensureDataDirs();
-    fs.writeFileSync(
-      BROADCAST_SESSIONS_FILE,
-      JSON.stringify(broadcastSessions.slice(0, 100), null, 2),
-      'utf8'
-    );
+    writeJsonAtomic(BROADCAST_SESSIONS_FILE, broadcastSessions.slice(0, 100));
   } catch (err) {
     console.warn('Could not persist broadcast sessions:', err);
   }
@@ -346,6 +413,7 @@ export function serializeChannel(ch: BroadcastChannelRecord): BroadcastChannelSt
     reactionCount: ch.reactionCount,
     pinnedMessage: ch.pinnedMessage,
     activePoll: ch.activePoll,
+    googleChatSpace: ch.googleChatSpace || null,
   };
 }
 
@@ -364,6 +432,7 @@ export function serializeUserProfile(user: UserAccount) {
     avatarColor: user.avatarColor,
     links: user.links || {},
     profileCompleted: user.profileCompleted,
+    isAdmin: Boolean(user.isAdmin),
     createdAt: user.createdAt,
   };
 }
@@ -409,7 +478,6 @@ export function createAuthSession(userId: string): string {
     userId,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
-  persistSessions();
   return token;
 }
 
@@ -419,28 +487,43 @@ export function getAuthenticatedUserFromToken(token?: string | null): UserAccoun
   if (!sess) return null;
   if (Date.now() > sess.expiresAt) {
     sessionsByToken.delete(token);
-    persistSessions();
     return null;
   }
   return usersById.get(sess.userId) || null;
 }
 
+export function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const preVerified = (req as any).verifiedUser as UserAccount | undefined;
+  const token = extractSessionToken(req);
+  const user = preVerified || getAuthenticatedUserFromToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  (req as any).user = serializeUserProfile(user);
+  (req as any).authUser = user;
+  next();
+}
+
 export function requireCreatorProfile(req: Request, res: Response, next: NextFunction) {
   if (!verifyCookieMutationOrigin(req, res)) return;
+  const preVerified = (req as any).verifiedUser as UserAccount | undefined;
   const token = extractSessionToken(req);
-  const user = getAuthenticatedUserFromToken(token);
+  const user = preVerified || getAuthenticatedUserFromToken(token);
   if (!user || !user.profileCompleted) {
     res.status(401).json({
       error: 'Authentication and a completed profile are required to access Broadcaster and Admin channels.',
     });
     return;
   }
+  (req as any).user = serializeUserProfile(user);
   (req as any).authUser = user;
   next();
 }
 
 export function resolveActorIdentity(req: Request) {
-  const authUser = getAuthenticatedUserFromToken(extractSessionToken(req));
+  const preVerified = (req as any).verifiedUser as UserAccount | undefined;
+  const authUser = preVerified || getAuthenticatedUserFromToken(extractSessionToken(req));
   if (authUser) {
     return {
       id: authUser.id,
@@ -449,12 +532,15 @@ export function resolveActorIdentity(req: Request) {
       isRegistered: true,
     };
   }
-  const rawClientId = String(req.headers['x-client-id'] || '').trim().slice(0, 64);
+  const rawClientId = String(req.headers['x-client-id'] || '')
+    .trim()
+    .slice(0, 64)
+    .replace(/^usr_/i, 'anon_');
   const safeClientId = /^[a-zA-Z0-9_-]{3,64}$/.test(rawClientId) ? rawClientId : 'anon_listener';
   const rawClientName =
     String(req.headers['x-client-name'] || 'Guest Listener').trim().slice(0, 32) || 'Guest Listener';
   return {
-    id: safeClientId,
+    id: `guest_${safeClientId}`,
     name: rawClientName,
     avatarColor: '#64748b',
     isRegistered: false,

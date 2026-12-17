@@ -1,12 +1,72 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import type { Server } from 'socket.io';
 import {
   broadcastSessions,
   channels,
   getAllSerializedChannels,
+  getAuthenticatedUserFromToken,
+  requireAuth,
   requireCreatorProfile,
 } from '../store';
+import { extractSessionToken } from '../security';
 import { buildPlatformAnalyticsPayload, serverStartedAt } from '../realtime';
+
+function getConfiguredTurnUrls(): string[] {
+  if (process.env.TURN_URLS) {
+    return process.env.TURN_URLS.split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  if (process.env.TURN_HOST) {
+    const host = process.env.TURN_HOST.trim();
+    return [
+      `turn:${host}:3478?transport=udp`,
+      `turn:${host}:3478?transport=tcp`,
+      `turns:${host}:5349?transport=tcp`,
+    ];
+  }
+  if (process.env.TURN_URL) {
+    return [process.env.TURN_URL.trim()];
+  }
+  return [];
+}
+
+function generateTurnCredentials(userId: string, ttlSeconds = 3600) {
+  const secret = process.env.TURN_SECRET;
+  if (!secret) return null;
+  const username = `${Math.floor(Date.now() / 1000) + ttlSeconds}:${userId}`;
+  const credential = crypto.createHmac('sha1', secret).update(username).digest('base64');
+  return { username, credential, ttl: ttlSeconds };
+}
+
+function buildIceConfiguration(userId: string): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  const turnUrls = getConfiguredTurnUrls();
+  if (turnUrls.length > 0) {
+    const dynamicCreds = generateTurnCredentials(userId);
+    if (dynamicCreds) {
+      iceServers.push({
+        urls: turnUrls,
+        username: dynamicCreds.username,
+        credential: dynamicCreds.credential,
+      });
+    } else if (process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+      iceServers.push({
+        urls: turnUrls,
+        username: process.env.TURN_USERNAME,
+        credential: process.env.TURN_CREDENTIAL,
+      });
+    }
+  }
+  return {
+    iceServers,
+    iceTransportPolicy: 'all',
+  };
+}
 
 export function createStudioRouter(io: Server): Router {
   const router = Router();
@@ -32,19 +92,40 @@ export function createStudioRouter(io: Server): Router {
     res.json(getAllSerializedChannels());
   });
 
-  router.get('/rtc-config', (_req: Request, res: Response) => {
-    const iceServers: RTCIceServer[] = [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ];
-    if (process.env.TURN_URL) {
-      iceServers.push({
-        urls: process.env.TURN_URL,
-        username: process.env.TURN_USERNAME || undefined,
-        credential: process.env.TURN_CREDENTIAL || undefined,
+  router.get('/ice', requireAuth, (req: Request, res: Response) => {
+    const user = (req as any).user;
+    const creds = generateTurnCredentials(user.id, 3600);
+    const turnUrls = getConfiguredTurnUrls();
+    if (creds) {
+      res.json({
+        username: creds.username,
+        credential: creds.credential,
+        ttl: creds.ttl,
+        urls: turnUrls,
+        ...buildIceConfiguration(user.id),
       });
+      return;
     }
-    res.json({ iceServers });
+    if (process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL && turnUrls.length > 0) {
+      res.json({
+        username: process.env.TURN_USERNAME,
+        credential: process.env.TURN_CREDENTIAL,
+        urls: turnUrls,
+        ...buildIceConfiguration(user.id),
+      });
+      return;
+    }
+    res.status(503).json({
+      error: 'TURN_SECRET is not configured on the server.',
+      ...buildIceConfiguration(user.id),
+    });
+  });
+
+  router.get('/rtc-config', (req: Request, res: Response) => {
+    const authUser =
+      (req as any).verifiedUser || getAuthenticatedUserFromToken(extractSessionToken(req));
+    const actorId = authUser?.id || 'viewer';
+    res.json(buildIceConfiguration(actorId));
   });
 
   router.post('/multistream/verify', requireCreatorProfile, (req: Request, res: Response) => {

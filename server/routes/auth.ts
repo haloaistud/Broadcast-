@@ -1,30 +1,29 @@
-import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import type { Server } from 'socket.io';
-import type { PublicUserProfile, UserAccount } from '../types';
+import type { PublicUserProfile } from '../types';
 import {
   channels,
   createAuthSession,
   getAuthenticatedUserFromToken,
   persistChannels,
-  persistSessions,
-  persistUsers,
+  resolveAuthenticatedUserAsync,
   serializeChannel,
   serializePublicProfile,
   serializeUserProfile,
   sessionsByToken,
-  usersByEmail,
+  upsertFirebaseRuntimeUser,
   usersById,
 } from '../store';
 import {
   clearAuthSessionCookie,
+  extractBearerToken,
   extractSessionToken,
-  hashPassword,
+  isAllowedOrigin,
   sanitizeProfileLinks,
   setAuthSessionCookie,
   verifyCookieMutationOrigin,
-  verifyPassword,
 } from '../security';
+import { verifyFirebaseIdToken } from '../firebaseAdmin';
 import {
   broadcastChannelsSync,
   broadcastPlatformUsers,
@@ -34,71 +33,65 @@ import {
 export function createAuthRouter(io: Server): Router {
   const router = Router();
 
-  router.post('/auth/register', (req: Request, res: Response) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const password = String(req.body?.password || '');
-    const displayName = String(req.body?.displayName || '').trim().slice(0, 40);
-    const tagline = String(req.body?.tagline || '').trim().slice(0, 90);
-    const bio = String(req.body?.bio || '').trim().slice(0, 160);
-    const favoriteTopic = String(req.body?.favoriteTopic || '#LiveMusic').trim() || '#LiveMusic';
-    const avatarColor = String(req.body?.avatarColor || '#6366f1').trim();
-    const links = sanitizeProfileLinks(req.body?.links);
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
+  // Verify Firebase Auth ID token and sync Firestore-managed user profile into active rooms
+  router.post('/auth/firebase-session', async (req: Request, res: Response) => {
+    if (req.headers.origin && !isAllowedOrigin(req.headers.origin, req)) {
+      res.status(403).json({ error: 'Cross-site session sync rejected.' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters.' });
-      return;
-    }
-    if (usersByEmail.has(email)) {
-      res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
+    const idToken = extractBearerToken(req) || String(req.body?.idToken || '').trim();
+    const decoded = await verifyFirebaseIdToken(idToken);
+    if (!decoded || !decoded.uid) {
+      res.status(401).json({ error: 'Valid Firebase ID token is required.' });
       return;
     }
 
-    const { salt, hash } = hashPassword(password);
-    const user: UserAccount = {
-      id: `usr_${crypto.randomUUID()}`,
-      email,
-      passwordHash: hash,
-      salt,
-      displayName,
-      tagline: tagline || 'Creator on Superstar Hub',
-      bio: bio || 'Creator and live audio host on Superstar Broadcast Hub.',
-      favoriteTopic,
-      avatarColor: /^#[0-9a-fA-F]{6}$/.test(avatarColor) ? avatarColor : '#6366f1',
-      links,
-      profileCompleted: displayName.length >= 2,
-      createdAt: new Date().toISOString(),
-    };
-    usersByEmail.set(email, user);
-    usersById.set(user.id, user);
-    persistUsers();
+    const user = upsertFirebaseRuntimeUser({
+      uid: decoded.uid,
+      email: String(decoded.email || ''),
+      emailVerified: Boolean(decoded.email_verified),
+      displayName: req.body?.displayName ?? (typeof decoded.name === 'string' ? decoded.name : undefined),
+      tagline: req.body?.tagline,
+      bio: req.body?.bio,
+      favoriteTopic: req.body?.favoriteTopic,
+      avatarColor: req.body?.avatarColor,
+      links: req.body?.links,
+      profileCompleted: req.body?.profileCompleted,
+    });
 
     const token = createAuthSession(user.id);
     const remember = req.body?.rememberMe !== false;
     setAuthSessionCookie(req, res, token, remember);
-    res.status(201).json({ token, user: serializeUserProfile(user) });
-  });
 
-  router.post('/auth/login', (req: Request, res: Response) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const password = String(req.body?.password || '');
-    const user = usersByEmail.get(email);
-    if (!user || !verifyPassword(password, user)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
+    for (const sock of io.sockets.sockets.values()) {
+      if (sock.data?.userId === user.id) {
+        sock.data.profileCompleted = user.profileCompleted;
+        sock.data.username = user.displayName;
+        sock.data.avatarColor = user.avatarColor;
+        sock.data.isAdmin = Boolean(user.isAdmin);
+      }
     }
-    const token = createAuthSession(user.id);
-    const remember = req.body?.rememberMe !== false;
-    setAuthSessionCookie(req, res, token, remember);
+
+    let channelsChanged = false;
+    for (const ch of channels.values()) {
+      if (ch.hostProfileId === user.id && ch.hostName !== user.displayName) {
+        ch.hostName = user.displayName;
+        channelsChanged = true;
+        io.emit('channel:updated', serializeChannel(ch));
+      }
+    }
+    if (channelsChanged) {
+      persistChannels();
+      broadcastChannelsSync(io);
+    }
+    broadcastPlatformUsers(io);
+
     res.json({ token, user: serializeUserProfile(user) });
   });
 
-  router.get('/auth/me', (req: Request, res: Response) => {
+  router.get('/auth/me', async (req: Request, res: Response) => {
     const token = extractSessionToken(req);
-    const user = getAuthenticatedUserFromToken(token);
+    const user = (req as any).verifiedUser || (await resolveAuthenticatedUserAsync(token));
     if (!user) {
       res.status(401).json({ error: 'Not authenticated' });
       return;
@@ -106,9 +99,10 @@ export function createAuthRouter(io: Server): Router {
     res.json({ token, user: serializeUserProfile(user) });
   });
 
-  router.post('/auth/profile', (req: Request, res: Response) => {
+  router.post('/auth/profile', async (req: Request, res: Response) => {
     if (!verifyCookieMutationOrigin(req, res)) return;
-    const user = getAuthenticatedUserFromToken(extractSessionToken(req));
+    const token = extractSessionToken(req);
+    const user = (req as any).verifiedUser || (await resolveAuthenticatedUserAsync(token));
     if (!user) {
       res.status(401).json({ error: 'Please log in before updating your profile.' });
       return;
@@ -134,7 +128,6 @@ export function createAuthRouter(io: Server): Router {
       user.links = sanitizeProfileLinks(req.body.links);
     }
     user.profileCompleted = true;
-    persistUsers();
 
     for (const sock of io.sockets.sockets.values()) {
       if (sock.data?.userId === user.id) {
@@ -165,7 +158,6 @@ export function createAuthRouter(io: Server): Router {
     const token = extractSessionToken(req);
     if (token) {
       sessionsByToken.delete(token);
-      persistSessions();
     }
     clearAuthSessionCookie(req, res);
     res.json({ success: true });

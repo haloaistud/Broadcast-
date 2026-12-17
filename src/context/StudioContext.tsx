@@ -1,5 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  GoogleAuthProvider,
+  onIdTokenChanged,
+  setPersistence,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import type {
   AppViewMode,
   AuthUser,
@@ -7,6 +17,8 @@ import type {
   BroadcastSession,
   ChatMessage,
   ConnectedUserSnapshot,
+  LinkedGoogleChatSpace,
+  LoginEventRecord,
   MediaDeviceOption,
   PlatformStats,
   PodcastEpisode,
@@ -20,6 +32,18 @@ import type {
   ToastItem,
   ViewerSubTab,
 } from '../types/studio';
+import { auth, createGoogleChatProvider, googleProvider } from '../firebase';
+import {
+  clearCachedGoogleChatToken,
+  initGoogleChatAuthListener,
+  setCachedGoogleChatToken,
+  setGoogleChatSigningIn,
+} from '../services/googleChat';
+import {
+  fetchPublicProfileFromFirestore,
+  saveCreatorProfileToFirestore,
+  syncFirebaseLoginAndProfile,
+} from '../services/userProfileDb';
 import {
   acquireStudioBroadcastStream,
   enumerateStudioDevices,
@@ -32,18 +56,6 @@ interface FloatingReaction {
   id: string;
   emoji: string;
   offsetPct: number;
-}
-
-interface RegisterPayload {
-  email: string;
-  password: string;
-  displayName: string;
-  tagline: string;
-  bio: string;
-  favoriteTopic: string;
-  avatarColor: string;
-  links: ProfileLinks;
-  rememberMe?: boolean;
 }
 
 interface ProfileUpdatePayload {
@@ -103,6 +115,7 @@ interface StudioContextValue {
   setStageMuted: (muted: boolean) => void;
   rttMs: number | null;
   isBroadcasting: boolean;
+  broadcastingChannelId: string | null;
   isPreviewingCamera: boolean;
   broadcasterMicMuted: boolean;
   broadcasterScreenSharing: boolean;
@@ -134,16 +147,26 @@ interface StudioContextValue {
   authReady: boolean;
   authToken: string | null;
   authUser: AuthUser | null;
+  loginHistory: LoginEventRecord[];
   hasCreatorProfile: boolean;
   authModalOpen: boolean;
   authModalTab: 'login' | 'register' | 'profile';
   authReason: string | null;
   openAuthModal: (tab?: 'login' | 'register' | 'profile', reason?: string | null) => void;
   closeAuthModal: () => void;
-  loginAccount: (email: string, password: string, rememberMe?: boolean) => Promise<boolean>;
-  registerAccount: (payload: RegisterPayload) => Promise<boolean>;
+  loginWithGoogle: (rememberMe?: boolean) => Promise<boolean>;
   updateProfile: (payload: ProfileUpdatePayload) => Promise<boolean>;
   logoutAccount: () => Promise<void>;
+
+  googleChatAuthChecking: boolean;
+  googleChatToken: string | null;
+  googleChatUserEmail: string | null;
+  googleChatConnecting: boolean;
+  googleChatAuthNotice: string | null;
+  connectGoogleChat: (includeAdminScopes?: boolean) => Promise<boolean>;
+  disconnectGoogleChat: () => void;
+  invalidateGoogleChatToken: (reason?: string) => void;
+  linkChannelGoogleChatSpace: (channelId: string, space: LinkedGoogleChatSpace | null) => void;
 
   profileModalOpen: boolean;
   profileModalLoading: boolean;
@@ -257,6 +280,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [streamFps, setStreamFps] = useState<number | null>(null);
   const [streamBitrateKbps, setStreamBitrateKbps] = useState<number | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const [broadcastingChannelId, setBroadcastingChannelId] = useState<string | null>(null);
   const [isPreviewingCamera, setIsPreviewingCamera] = useState(false);
   const [broadcasterMicMuted, setBroadcasterMicMuted] = useState(false);
   const [broadcasterScreenSharing, setBroadcasterScreenSharing] = useState(false);
@@ -279,13 +303,23 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [guestMode, setGuestMode] = useState<'video' | 'audio'>('audio');
   const [guestMuted, setGuestMuted] = useState(false);
 
-  // Auth & Profile
+  // Auth & Profile (Firebase Auth + Firestore)
   const [authReady, setAuthReady] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [loginHistory, setLoginHistory] = useState<LoginEventRecord[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register' | 'profile'>('login');
   const [authReason, setAuthReason] = useState<string | null>(null);
+  const firebaseUserRef = useRef<FirebaseUser | null>(null);
+  const interactiveLoginInFlightRef = useRef<boolean>(false);
+
+  // Google Chat OAuth (access token kept strictly in memory)
+  const [googleChatAuthChecking, setGoogleChatAuthChecking] = useState(true);
+  const [googleChatToken, setGoogleChatToken] = useState<string | null>(null);
+  const [googleChatUserEmail, setGoogleChatUserEmail] = useState<string | null>(null);
+  const [googleChatConnecting, setGoogleChatConnecting] = useState(false);
+  const [googleChatAuthNotice, setGoogleChatAuthNotice] = useState<string | null>(null);
 
   // Public Profile Modal
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -321,12 +355,22 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Refs
   const socketRef = useRef<Socket | null>(null);
-  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const rtcConfigRef = useRef<RTCConfiguration>({
+    iceServers: DEFAULT_ICE_SERVERS,
+    iceTransportPolicy: 'all',
+  });
   const activeChannelIdRef = useRef(activeChannelId);
+  const broadcastingChannelIdRef = useRef<string | null>(broadcastingChannelId);
   const channelsRef = useRef<BroadcastChannelState[]>([]);
+  const multiviewStreamsRef = useRef<Record<string, MediaStream>>({});
   const authTokenRef = useRef<string | null>(authToken);
   const authUserRef = useRef<AuthUser | null>(authUser);
   const localBroadcasterStreamRef = useRef<MediaStream | null>(null);
+  const captureKindRef = useRef<string>('idle');
+  const lastRecordingUrlRef = useRef<string | null>(null);
+  const applyCaptureSourceChangeRef = useRef<
+    ((nextMode: StreamSourceMode, nextVideoId?: string, nextAudioId?: string) => Promise<void>) | null
+  >(null);
   const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
   const canvasCleanupRef = useRef<(() => void) | null>(null);
   const localGuestStreamRef = useRef<MediaStream | null>(null);
@@ -348,14 +392,30 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     activeChannelIdRef.current = activeChannelId;
   }, [activeChannelId]);
   useEffect(() => {
+    broadcastingChannelIdRef.current = broadcastingChannelId;
+  }, [broadcastingChannelId]);
+  useEffect(() => {
     channelsRef.current = channels;
   }, [channels]);
+  useEffect(() => {
+    multiviewStreamsRef.current = multiviewStreams;
+  }, [multiviewStreams]);
   useEffect(() => {
     authTokenRef.current = authToken;
   }, [authToken]);
   useEffect(() => {
     authUserRef.current = authUser;
   }, [authUser]);
+  useEffect(() => {
+    captureKindRef.current = captureKindLabel;
+  }, [captureKindLabel]);
+  useEffect(() => {
+    return () => {
+      if (lastRecordingUrlRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(lastRecordingUrlRef.current);
+      }
+    };
+  }, []);
 
   const notify = useCallback((message: string, type: ToastItem['type'] = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -391,35 +451,138 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setSelectedAudioDeviceId(prev => prev || auds[0]?.deviceId || '');
   }, []);
 
-  useEffect(() => {
-    fetch('/api/rtc-config', { credentials: 'include' })
-      .then(r => (r.ok ? r.json() : null))
-      .then(data => {
-        if (data?.iceServers && Array.isArray(data.iceServers)) {
-          iceServersRef.current = data.iceServers;
+  const refreshIceConfig = useCallback(async (tokenOverride?: string | null) => {
+    try {
+      const rtcRes = await fetch('/api/rtc-config', { credentials: 'include' });
+      if (rtcRes.ok) {
+        const rtcData = await rtcRes.json();
+        if (rtcData?.iceServers && Array.isArray(rtcData.iceServers)) {
+          rtcConfigRef.current = {
+            iceServers: rtcData.iceServers,
+            iceTransportPolicy: rtcData.iceTransportPolicy || 'all',
+          };
         }
-      })
-      .catch(() => {});
-
-    fetch('/api/auth/me', {
-      credentials: 'include',
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    })
-      .then(r => (r.ok ? r.json() : null))
-      .then(data => {
-        if (data?.user) {
-          if (data.token) setAuthToken(data.token);
-          setAuthUser(data.user);
-          if (socketRef.current && data.token) {
-            socketRef.current.emit('auth:authenticate', { token: data.token });
+      }
+      const token = tokenOverride !== undefined ? tokenOverride : authTokenRef.current;
+      if (token || authUserRef.current) {
+        const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const iceRes = await fetch('/api/ice', { credentials: 'include', headers });
+        if (iceRes.ok) {
+          const creds = await iceRes.json();
+          if (creds?.iceServers && Array.isArray(creds.iceServers)) {
+            rtcConfigRef.current = {
+              iceServers: creds.iceServers,
+              iceTransportPolicy: creds.iceTransportPolicy || 'all',
+            };
+          } else if (creds?.username && creds?.credential && Array.isArray(creds?.urls) && creds.urls.length > 0) {
+            rtcConfigRef.current = {
+              iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                {
+                  urls: creds.urls,
+                  username: creds.username,
+                  credential: creds.credential,
+                },
+              ],
+              iceTransportPolicy: 'all',
+            };
           }
         }
-      })
-      .catch(() => {})
-      .finally(() => setAuthReady(true));
+      }
+    } catch {
+      // Fallback to default STUN configuration
+    }
+  }, []);
+
+  const syncBackendSession = useCallback(async (idToken: string, user: AuthUser) => {
+    try {
+      await fetch('/api/auth/firebase-session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          displayName: user.displayName,
+          tagline: user.tagline,
+          bio: user.bio,
+          favoriteTopic: user.favoriteTopic,
+          avatarColor: user.avatarColor,
+          links: user.links,
+          profileCompleted: user.profileCompleted,
+          rememberMe: user.rememberMe !== false,
+        }),
+      });
+    } catch {
+      // Non-fatal; Bearer token remains valid on requests
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshIceConfig();
+    const iceRefreshTimer = window.setInterval(() => {
+      refreshIceConfig();
+    }, 45 * 60 * 1000);
+
+    const unsubscribeAuth = onIdTokenChanged(auth, async fbUser => {
+      firebaseUserRef.current = fbUser;
+      if (!fbUser) {
+        clearCachedGoogleChatToken();
+        setGoogleChatToken(null);
+        setGoogleChatUserEmail(null);
+        setAuthToken(null);
+        setAuthUser(null);
+        setLoginHistory([]);
+        refreshIceConfig(null);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const idToken = await fbUser.getIdToken();
+        setAuthToken(idToken);
+
+        if (!interactiveLoginInFlightRef.current) {
+          const { user, loginHistory: history } = await syncFirebaseLoginAndProfile(fbUser, {
+            recordLoginEvent: false,
+          });
+          setAuthUser(user);
+          setLoginHistory(history);
+          await syncBackendSession(idToken, user);
+        }
+
+        refreshIceConfig(idToken);
+        if (socketRef.current) {
+          socketRef.current.emit('auth:authenticate', { token: idToken });
+        }
+      } catch (err) {
+        console.error('Firebase auth state sync failed:', err);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    const unsubscribeGoogleChat = initGoogleChatAuthListener((fbUser, token) => {
+      if (fbUser && token) {
+        setGoogleChatToken(token);
+        setGoogleChatUserEmail(fbUser.email || fbUser.displayName || null);
+      } else {
+        setGoogleChatToken(null);
+        setGoogleChatUserEmail(null);
+      }
+      setGoogleChatAuthChecking(false);
+    });
 
     refreshMediaDevices();
-  }, [refreshMediaDevices]);
+    return () => {
+      unsubscribeAuth();
+      unsubscribeGoogleChat();
+      window.clearInterval(iceRefreshTimer);
+    };
+  }, [refreshMediaDevices, refreshIceConfig, syncBackendSession]);
 
   // Real HTML5 Audio Podcast Player lifecycle
   const getAudioPlayer = useCallback(() => {
@@ -663,6 +826,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
         if (!ch.isLive) {
           closeViewerPeerForChannel(ch.id);
+          if (ch.id === broadcastingChannelIdRef.current) {
+            broadcastingChannelIdRef.current = null;
+            setBroadcastingChannelId(null);
+            setIsBroadcasting(false);
+          }
         } else if (ch.id === activeChannelIdRef.current && ch.broadcasterId !== s.id) {
           requestChannelStream(s, ch);
         }
@@ -678,6 +846,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       s.on('channel:deleted', ({ channelId }: { channelId: string }) => {
         setChannels(prev => prev.filter(c => c.id !== channelId));
         closeViewerPeerForChannel(channelId);
+        if (channelId === broadcastingChannelIdRef.current) {
+          broadcastingChannelIdRef.current = null;
+          setBroadcastingChannelId(null);
+          setIsBroadcasting(false);
+        }
       });
 
       s.on(
@@ -696,13 +869,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const existingPc = viewerPeersRef.current.get(payload.channel.id);
             const sameBroadcaster =
               viewerPeerBroadcasterRef.current.get(payload.channel.id) === payload.channel.broadcasterId;
-            if (existingPc && sameBroadcaster) {
-              setMultiviewStreams(prev => {
-                if (prev[payload.channel.id]) {
-                  setRemoteStageStream(prev[payload.channel.id]);
-                }
-                return prev;
-              });
+            if (existingPc && sameBroadcaster && multiviewStreamsRef.current[payload.channel.id]) {
+              setRemoteStageStream(multiviewStreamsRef.current[payload.channel.id]);
             } else {
               setRemoteStageStream(null);
             }
@@ -806,7 +974,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             existing.close();
           }
 
-          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+          const pc = new RTCPeerConnection(rtcConfigRef.current);
           broadcasterPeersRef.current.set(viewerId, pc);
           setBroadcasterPeerCount(broadcasterPeersRef.current.size);
 
@@ -862,7 +1030,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 pendingIceCandidatesRef.current.delete(existing);
                 existing.close();
               }
-              pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+              pc = new RTCPeerConnection(rtcConfigRef.current);
               viewerPeersRef.current.set(chKey, pc);
               viewerPeerBroadcasterRef.current.set(chKey, from);
 
@@ -992,7 +1160,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             pendingIceCandidatesRef.current.delete(existing);
             existing.close();
           }
-          const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+          const pc = new RTCPeerConnection(rtcConfigRef.current);
           guestOutgoingPeersRef.current.set(subscriberId, pc);
           gStream.getTracks().forEach(track => pc.addTrack(track, gStream));
           pc.onicecandidate = e => {
@@ -1015,7 +1183,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               pendingIceCandidatesRef.current.delete(existing);
               existing.close();
             }
-            const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+            const pc = new RTCPeerConnection(rtcConfigRef.current);
             guestIncomingPeersRef.current.set(from, pc);
             const gAssembled = new MediaStream();
             pc.ontrack = e => {
@@ -1103,13 +1271,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => window.clearInterval(timer);
   }, []);
 
+  // Prune non-active multiview WebRTC peer connections when leaving the All Channels grid
+  useEffect(() => {
+    if (viewMode === 'viewer' && viewerSubTab === 'multiview') return;
+    Array.from(viewerPeersRef.current.keys()).forEach(chId => {
+      if (chId !== activeChannelId) {
+        closeViewerPeerForChannel(chId);
+      }
+    });
+  }, [viewMode, viewerSubTab, activeChannelId, closeViewerPeerForChannel]);
+
   const activeChannel = useMemo(
     () => channels.find(c => c.id === activeChannelId) || channels[0] || null,
     [channels, activeChannelId]
   );
 
   const isSelfBroadcastingActiveChannel = Boolean(
-    activeChannel?.isLive &&
+    broadcastingChannelId &&
+      activeChannel?.id === broadcastingChannelId &&
+      activeChannel?.isLive &&
       activeChannel.broadcasterId &&
       socketId &&
       activeChannel.broadcasterId === socketId &&
@@ -1189,118 +1369,228 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [hasCreatorProfile, openAuthModal, actorHeaders]
   );
 
-  const loginAccount = useCallback(
-    async (email: string, password: string, rememberMe = true) => {
+  const loginWithGoogle = useCallback(
+    async (rememberMe = true) => {
+      interactiveLoginInFlightRef.current = true;
       try {
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-          body: JSON.stringify({ email, password, rememberMe }),
+        await setPersistence(
+          auth,
+          rememberMe ? browserLocalPersistence : browserSessionPersistence
+        );
+        const cred = await signInWithPopup(auth, googleProvider);
+        firebaseUserRef.current = cred.user;
+        const idToken = await cred.user.getIdToken();
+        const { user, loginHistory: history } = await syncFirebaseLoginAndProfile(cred.user, {
+          rememberMe,
+          recordLoginEvent: true,
         });
-        const data = await res.json();
-        if (!res.ok) {
-          notify(data.error || 'Login failed.', 'error');
-          return false;
-        }
-        setAuthToken(data.token);
-        setAuthUser(data.user);
-        socketRef.current?.emit('auth:authenticate', { token: data.token });
-        if (!data.user.profileCompleted) {
+
+        setAuthToken(idToken);
+        setAuthUser(user);
+        setLoginHistory(history);
+        await syncBackendSession(idToken, user);
+        refreshIceConfig(idToken);
+        socketRef.current?.emit('auth:authenticate', { token: idToken });
+
+        if (!user.profileCompleted) {
           setAuthModalTab('profile');
           setAuthReason('Complete your display name to unlock creator tools.');
         } else {
           setAuthModalOpen(false);
-          notify(`Signed in as ${data.user.displayName}. Session saved.`, 'success');
+          notify(`Signed in as ${user.displayName}. Login & profile saved in database.`, 'success');
         }
         fetchPodcasts();
         return true;
-      } catch {
-        notify('Unable to reach server during login.', 'error');
-        return false;
-      }
-    },
-    [notify, fetchPodcasts]
-  );
-
-  const registerAccount = useCallback(
-    async (payload: RegisterPayload) => {
-      try {
-        const res = await fetch('/api/auth/register', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-          body: JSON.stringify({ ...payload, rememberMe: payload.rememberMe !== false }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          notify(data.error || 'Registration failed.', 'error');
+      } catch (err: any) {
+        const code = err?.code || '';
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          notify('Sign-in popup closed before completion.', 'info');
           return false;
         }
-        setAuthToken(data.token);
-        setAuthUser(data.user);
-        socketRef.current?.emit('auth:authenticate', { token: data.token });
-        setAuthModalOpen(false);
-        notify(`Welcome, ${data.user.displayName}. Account & profile saved.`, 'success');
-        fetchPodcasts();
-        return true;
-      } catch {
-        notify('Unable to reach server during sign up.', 'error');
+        if (code === 'auth/popup-blocked') {
+          notify('Popup blocked by browser. Please allow popups for Google Sign-In.', 'error');
+          return false;
+        }
+        const msg = err instanceof Error ? err.message : 'Unable to complete sign-in.';
+        notify(msg.includes('Firestore') ? 'Database permission check failed during sign-in.' : msg, 'error');
         return false;
+      } finally {
+        interactiveLoginInFlightRef.current = false;
       }
     },
-    [notify, fetchPodcasts]
+    [notify, fetchPodcasts, refreshIceConfig, syncBackendSession]
   );
 
   const updateProfile = useCallback(
     async (payload: ProfileUpdatePayload) => {
-      if (!authTokenRef.current && !authUserRef.current) {
-        notify('Please log in first.', 'error');
+      const fbUser = firebaseUserRef.current || auth.currentUser;
+      if (!fbUser) {
+        notify('Please sign in first.', 'error');
         return false;
       }
       try {
-        const res = await fetch('/api/auth/profile', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          notify(data.error || 'Could not update profile.', 'error');
-          return false;
-        }
-        setAuthUser(data.user);
-        if (authTokenRef.current) {
-          socketRef.current?.emit('auth:authenticate', { token: authTokenRef.current });
-        }
+        const updatedUser = await saveCreatorProfileToFirestore(fbUser, payload);
+        const idToken = await fbUser.getIdToken();
+        setAuthToken(idToken);
+        setAuthUser(updatedUser);
+        await syncBackendSession(idToken, updatedUser);
+        socketRef.current?.emit('auth:authenticate', { token: idToken });
         setAuthModalOpen(false);
-        notify('Creator profile saved.', 'success');
+        notify('Creator profile saved to database.', 'success');
         fetchPodcasts();
         return true;
-      } catch {
-        notify('Unable to save profile right now.', 'error');
+      } catch (err: any) {
+        notify(err instanceof Error ? err.message : 'Unable to save profile right now.', 'error');
         return false;
       }
     },
-    [notify, fetchPodcasts, actorHeaders]
+    [notify, fetchPodcasts, syncBackendSession]
   );
 
   const logoutAccount = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // Continue clearing local/server session even if signOut rejects
+    }
     fetch('/api/auth/logout', {
       method: 'POST',
       credentials: 'include',
       headers: actorHeaders(),
     }).catch(() => {});
 
+    broadcasterPeersRef.current.forEach(p => {
+      pendingIceCandidatesRef.current.delete(p);
+      p.close();
+    });
+    broadcasterPeersRef.current.clear();
+    setBroadcasterPeerCount(0);
+    if (canvasCleanupRef.current) {
+      canvasCleanupRef.current();
+      canvasCleanupRef.current = null;
+    }
+    if (localBroadcasterStreamRef.current) {
+      localBroadcasterStreamRef.current.getTracks().forEach(t => t.stop());
+      localBroadcasterStreamRef.current = null;
+    }
+    cameraTrackRef.current = null;
+    setLocalBroadcasterStream(null);
+    setIsPreviewingCamera(false);
+    setBroadcasterScreenSharing(false);
+    setCaptureKindLabel('idle');
+    broadcastingChannelIdRef.current = null;
+    setBroadcastingChannelId(null);
+
+    clearCachedGoogleChatToken();
+    setGoogleChatToken(null);
+    setGoogleChatUserEmail(null);
+    setGoogleChatAuthNotice(null);
+    firebaseUserRef.current = null;
     setAuthToken(null);
     setAuthUser(null);
+    setLoginHistory([]);
     setViewModeState('viewer');
     setIsBroadcasting(false);
+    refreshIceConfig(null);
     socketRef.current?.emit('auth:logout');
     notify('Signed out to Listener mode.', 'info');
     fetchPodcasts();
-  }, [notify, fetchPodcasts, actorHeaders]);
+  }, [notify, fetchPodcasts, actorHeaders, refreshIceConfig]);
+
+  const connectGoogleChat = useCallback(
+    async (includeAdminScopes = false): Promise<boolean> => {
+      setGoogleChatConnecting(true);
+      setGoogleChatAuthNotice(null);
+      setGoogleChatSigningIn(true);
+      interactiveLoginInFlightRef.current = true;
+      try {
+        const provider = createGoogleChatProvider(includeAdminScopes);
+        const result = await signInWithPopup(auth, provider);
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        const accessToken = credential?.accessToken;
+        if (!accessToken) {
+          throw new Error(
+            'Google did not return an access token for Google Chat. Please try signing in again.'
+          );
+        }
+
+        setCachedGoogleChatToken(accessToken, result.user.uid);
+        setGoogleChatToken(accessToken);
+        setGoogleChatUserEmail(result.user.email || result.user.displayName || null);
+        firebaseUserRef.current = result.user;
+
+        // Keep the studio profile & backend session synchronized with the signed-in Google account.
+        try {
+          const idToken = await result.user.getIdToken();
+          const { user, loginHistory: history } = await syncFirebaseLoginAndProfile(result.user, {
+            rememberMe: true,
+            recordLoginEvent: true,
+          });
+          setAuthToken(idToken);
+          setAuthUser(user);
+          setLoginHistory(history);
+          await syncBackendSession(idToken, user);
+          refreshIceConfig(idToken);
+          socketRef.current?.emit('auth:authenticate', { token: idToken });
+          fetchPodcasts();
+        } catch (profileErr) {
+          console.warn('Studio profile sync after Google Chat sign-in failed:', profileErr);
+        }
+
+        notify('Connected to Google Chat.', 'success');
+        return true;
+      } catch (err: any) {
+        const code = err?.code || '';
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          setGoogleChatAuthNotice('Sign-in was cancelled before finishing.');
+          return false;
+        }
+        if (code === 'auth/popup-blocked') {
+          setGoogleChatAuthNotice('Pop-up was blocked by your browser. Allow pop-ups and try again.');
+          return false;
+        }
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to connect to Google Chat. Please try again.';
+        setGoogleChatAuthNotice(msg);
+        return false;
+      } finally {
+        setGoogleChatSigningIn(false);
+        interactiveLoginInFlightRef.current = false;
+        setGoogleChatConnecting(false);
+        setGoogleChatAuthChecking(false);
+      }
+    },
+    [notify, fetchPodcasts, refreshIceConfig, syncBackendSession]
+  );
+
+  const disconnectGoogleChat = useCallback(() => {
+    clearCachedGoogleChatToken();
+    setGoogleChatToken(null);
+    setGoogleChatUserEmail(null);
+    setGoogleChatAuthNotice(null);
+    notify('Disconnected Google Chat for this session.', 'info');
+  }, [notify]);
+
+  const invalidateGoogleChatToken = useCallback((reason?: string) => {
+    clearCachedGoogleChatToken();
+    setGoogleChatToken(null);
+    if (reason) {
+      setGoogleChatAuthNotice(reason);
+    }
+  }, []);
+
+  const linkChannelGoogleChatSpace = useCallback(
+    (channelId: string, space: LinkedGoogleChatSpace | null) => {
+      if (!channelId) return;
+      socketRef.current?.emit('channel:update-settings', {
+        channelId,
+        googleChatSpace: space,
+      });
+    },
+    []
+  );
 
   const openUserProfile = useCallback(
     async (profileId: string, fallback?: Partial<PublicUserProfile>) => {
@@ -1324,12 +1614,24 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
       }
       try {
-        const res = await fetch(`/api/users/${encodeURIComponent(profileId)}/profile`, {
-          credentials: 'include',
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.profile) setInspectedProfile(data.profile);
+        const [dbProfile, apiRes] = await Promise.all([
+          fetchPublicProfileFromFirestore(profileId).catch(() => null),
+          fetch(`/api/users/${encodeURIComponent(profileId)}/profile`, {
+            credentials: 'include',
+          })
+            .then(r => (r.ok ? r.json() : null))
+            .catch(() => null),
+        ]);
+        const liveProfile = apiRes?.profile as PublicUserProfile | undefined;
+        if (dbProfile) {
+          setInspectedProfile({
+            ...dbProfile,
+            role: liveProfile?.role || dbProfile.role,
+            activeChannelId: liveProfile?.activeChannelId,
+            activeChannelName: liveProfile?.activeChannelName,
+          });
+        } else if (liveProfile) {
+          setInspectedProfile(liveProfile);
         }
       } catch {
         // Fallback stays shown
@@ -1420,6 +1722,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setCaptureKindLabel('idle');
   }, []);
 
+  const handleScreenShareEnded = useCallback(() => {
+    if (captureKindRef.current !== 'screen-share' || !localBroadcasterStreamRef.current) return;
+    notify('Screen share stopped — switching back to camera/studio feed.', 'info');
+    applyCaptureSourceChangeRef.current?.('camera').catch(() => {});
+  }, [notify]);
+
   const previewBroadcasterCamera = useCallback(
     async (labelName = 'Studio Preview', labelHost = authUserRef.current?.displayName || 'Creator') => {
       if (isBroadcasting) return;
@@ -1431,11 +1739,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         labelName,
         labelHost,
         onFallbackNotice: msg => notify(msg, 'info'),
+        onScreenTrackEnded: handleScreenShareEnded,
       });
       await refreshMediaDevices();
       canvasCleanupRef.current = acquired.cleanupCanvas;
       localBroadcasterStreamRef.current = acquired.stream;
       cameraTrackRef.current = acquired.stream.getVideoTracks()[0] || null;
+      captureKindRef.current = acquired.kind;
       setLocalBroadcasterStream(acquired.stream);
       setIsPreviewingCamera(true);
       setBroadcasterScreenSharing(acquired.kind === 'screen-share');
@@ -1449,6 +1759,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       selectedAudioDeviceId,
       notify,
       refreshMediaDevices,
+      handleScreenShareEnded,
     ]
   );
 
@@ -1461,12 +1772,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const prevStream = localBroadcasterStreamRef.current;
     localBroadcasterStreamRef.current = nextStream;
     cameraTrackRef.current = nextStream.getVideoTracks()[0] || null;
+    captureKindRef.current = nextKind;
     setLocalBroadcasterStream(nextStream);
     setCaptureKindLabel(nextKind);
     setBroadcasterScreenSharing(nextKind === 'screen-share');
 
     const nextVideoTrack = nextStream.getVideoTracks()[0] || null;
     const nextAudioTrack = nextStream.getAudioTracks()[0] || null;
+    const targetChannelId = broadcastingChannelIdRef.current || activeChannelIdRef.current;
 
     for (const [viewerId, pc] of broadcasterPeersRef.current.entries()) {
       let needsOffer = false;
@@ -1495,7 +1808,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           socketRef.current?.emit('offer', {
             to: viewerId,
             description: pc.localDescription,
-            channelId: activeChannelIdRef.current,
+            channelId: targetChannelId,
           });
         } catch {
           // Ignore renegotiation error
@@ -1521,7 +1834,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       if (!isBroadcasting && !isPreviewingCamera) return;
 
-      const ch = channelsRef.current.find(c => c.id === activeChannelIdRef.current);
+      const ch = channelsRef.current.find(
+        c => c.id === (broadcastingChannelIdRef.current || activeChannelIdRef.current)
+      );
       const acquired = await acquireStudioBroadcastStream({
         sourceMode: nextMode,
         videoDeviceId: vidId,
@@ -1529,13 +1844,26 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         labelName: ch?.name || 'Live Channel',
         labelHost: authUserRef.current?.displayName || 'Creator',
         onFallbackNotice: msg => notify(msg, 'info'),
+        onScreenTrackEnded: handleScreenShareEnded,
       });
       if (canvasCleanupRef.current) canvasCleanupRef.current();
       canvasCleanupRef.current = acquired.cleanupCanvas;
       await replaceLiveStreamTracks(acquired.stream, acquired.kind);
     },
-    [selectedVideoDeviceId, selectedAudioDeviceId, isBroadcasting, isPreviewingCamera, notify, replaceLiveStreamTracks]
+    [
+      selectedVideoDeviceId,
+      selectedAudioDeviceId,
+      isBroadcasting,
+      isPreviewingCamera,
+      notify,
+      replaceLiveStreamTracks,
+      handleScreenShareEnded,
+    ]
   );
+
+  useEffect(() => {
+    applyCaptureSourceChangeRef.current = applyCaptureSourceChange;
+  }, [applyCaptureSourceChange]);
 
   const uploadStudioMedia = useCallback(
     async (blob: Blob, mimeType?: string): Promise<string | null> => {
@@ -1626,12 +1954,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       5,
       Math.round((Date.now() - recordingStartedAtRef.current) / 1000)
     );
+    if (lastRecordingUrlRef.current?.startsWith('blob:')) {
+      URL.revokeObjectURL(lastRecordingUrlRef.current);
+    }
     const localObjectUrl = URL.createObjectURL(stoppedBlob);
+    lastRecordingUrlRef.current = localObjectUrl;
     setLastRecordingUrl(localObjectUrl);
 
     const uploadedUrl = await uploadStudioMedia(stoppedBlob, stoppedBlob.type || 'video/webm');
     if (uploadedUrl) {
-      const ch = channelsRef.current.find(c => c.id === activeChannelIdRef.current);
+      const ch = channelsRef.current.find(
+        c => c.id === (broadcastingChannelIdRef.current || activeChannelIdRef.current)
+      );
       const validTopic: PodcastEpisode['topic'] =
         ch?.topic === '#TechTalks' || ch?.topic === '#LiveMusic' || ch?.topic === '#Gaming'
           ? ch.topic
@@ -1682,6 +2016,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             labelName: name || 'Live Stage',
             labelHost: hostName || authUserRef.current?.displayName || 'Creator',
             onFallbackNotice: msg => notify(msg, 'info'),
+            onScreenTrackEnded: handleScreenShareEnded,
           });
           await refreshMediaDevices();
           canvasCleanupRef.current = acquired.cleanupCanvas;
@@ -1691,6 +2026,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         localBroadcasterStreamRef.current = stream;
         cameraTrackRef.current = stream.getVideoTracks()[0] || null;
+        captureKindRef.current = kind;
+        broadcastingChannelIdRef.current = channelId;
+        setBroadcastingChannelId(channelId);
         setLocalBroadcasterStream(stream);
         setCaptureKindLabel(kind);
         setIsPreviewingCamera(false);
@@ -1717,6 +2055,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       selectedAudioDeviceId,
       notify,
       refreshMediaDevices,
+      handleScreenShareEnded,
     ]
   );
 
@@ -1724,7 +2063,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       toggleRecording().catch(() => {});
     }
-    const chId = activeChannel?.id || 'main-stage';
+    const chId = broadcastingChannelIdRef.current || activeChannelIdRef.current || 'main-stage';
     socketRef.current?.emit('stop-stream', { channelId: chId });
     broadcasterPeersRef.current.forEach(p => {
       pendingIceCandidatesRef.current.delete(p);
@@ -1732,11 +2071,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
     broadcasterPeersRef.current.clear();
     setBroadcasterPeerCount(0);
+    captureKindRef.current = 'idle';
     releaseLocalBroadcasterMedia();
+    broadcastingChannelIdRef.current = null;
+    setBroadcastingChannelId(null);
     setIsBroadcasting(false);
     setIsRecording(false);
     notify('Broadcast ended.', 'info');
-  }, [activeChannel?.id, releaseLocalBroadcasterMedia, notify, toggleRecording]);
+  }, [releaseLocalBroadcasterMedia, notify, toggleRecording]);
 
   const toggleBroadcasterMic = useCallback(() => {
     const stream = localBroadcasterStreamRef.current;
@@ -1746,16 +2088,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       t.enabled = !nextMuted;
     });
     setBroadcasterMicMuted(nextMuted);
-    if (activeChannel) {
+    const targetId = broadcastingChannelIdRef.current || activeChannel?.id;
+    const targetCh = channelsRef.current.find(c => c.id === targetId);
+    if (targetId) {
       socketRef.current?.emit('channel:update-settings', {
-        channelId: activeChannel.id,
+        channelId: targetId,
         audioChannels: {
-          hostMic: activeChannel.audioChannels?.hostMic ?? 80,
+          hostMic: targetCh?.audioChannels?.hostMic ?? 80,
           micMuted: nextMuted,
         },
       });
     }
-  }, [broadcasterMicMuted, activeChannel]);
+  }, [broadcasterMicMuted, activeChannel?.id]);
 
   const toggleScreenShare = useCallback(async () => {
     if (!localBroadcasterStreamRef.current) return;
@@ -1832,6 +2176,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const joinAsGuest = useCallback(
     async (mode: 'video' | 'audio') => {
+      if (!socketRef.current?.connected) {
+        notify('Connecting to live studio server — please try again in a moment.', 'error');
+        return;
+      }
       try {
         let gStream: MediaStream;
         try {
@@ -1850,7 +2198,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setGuestMode(mode);
         setGuestMuted(false);
         setGuestJoined(true);
-        socketRef.current?.emit('guest:join', {
+        socketRef.current.emit('guest:join', {
           channelId: activeChannelIdRef.current,
           mode,
         });
@@ -2207,6 +2555,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setStageMuted,
       rttMs,
       isBroadcasting,
+      broadcastingChannelId,
       isPreviewingCamera,
       broadcasterMicMuted,
       broadcasterScreenSharing,
@@ -2232,16 +2581,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       authReady,
       authToken,
       authUser,
+      loginHistory,
       hasCreatorProfile,
       authModalOpen,
       authModalTab,
       authReason,
       openAuthModal,
       closeAuthModal,
-      loginAccount,
-      registerAccount,
+      loginWithGoogle,
       updateProfile,
       logoutAccount,
+      googleChatAuthChecking,
+      googleChatToken,
+      googleChatUserEmail,
+      googleChatConnecting,
+      googleChatAuthNotice,
+      connectGoogleChat,
+      disconnectGoogleChat,
+      invalidateGoogleChatToken,
+      linkChannelGoogleChatSpace,
       profileModalOpen,
       profileModalLoading,
       inspectedProfile,
@@ -2335,6 +2693,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       stageMuted,
       rttMs,
       isBroadcasting,
+      broadcastingChannelId,
       isPreviewingCamera,
       broadcasterMicMuted,
       broadcasterScreenSharing,
@@ -2357,16 +2716,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       authReady,
       authToken,
       authUser,
+      loginHistory,
       hasCreatorProfile,
       authModalOpen,
       authModalTab,
       authReason,
       openAuthModal,
       closeAuthModal,
-      loginAccount,
-      registerAccount,
+      loginWithGoogle,
       updateProfile,
       logoutAccount,
+      googleChatAuthChecking,
+      googleChatToken,
+      googleChatUserEmail,
+      googleChatConnecting,
+      googleChatAuthNotice,
+      connectGoogleChat,
+      disconnectGoogleChat,
+      invalidateGoogleChatToken,
+      linkChannelGoogleChatSpace,
       profileModalOpen,
       profileModalLoading,
       inspectedProfile,

@@ -8,24 +8,56 @@ import type { ProfileLinks, UserAccount } from './types';
 export const SESSION_COOKIE_NAME = 'sbh_session';
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-export function isAllowedOrigin(origin: string | undefined): boolean {
+import type { IncomingMessage } from 'http';
+
+export function getRequestHost(req?: IncomingMessage | Request): string {
+  if (!req?.headers) return '';
+  const raw = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return raw;
+}
+
+function getConfiguredOrigins(): URL[] {
+  const candidates = [
+    process.env.PUBLIC_APP_URL,
+    process.env.PUBLIC_SOCKET_URL,
+    process.env.VITE_SOCKET_URL,
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ]
+    .map(v => String(v || '').trim())
+    .filter(Boolean);
+
+  const parsed: URL[] = [];
+  for (const item of candidates) {
+    try {
+      parsed.push(new URL(item));
+    } catch {
+      // Ignore malformed origin entries
+    }
+  }
+  return parsed;
+}
+
+export function isAllowedOrigin(
+  origin: string | undefined,
+  req?: IncomingMessage | Request
+): boolean {
   if (!origin) return true;
   try {
     const url = new URL(origin);
-    const host = url.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.endsWith('.run.app') ||
-      host.endsWith('.vercel.app') ||
-      host.endsWith('.onrender.com')
-    ) {
+    const hostname = url.hostname.toLowerCase();
+    const hostHeader = getRequestHost(req);
+    if (hostHeader && url.host.toLowerCase() === hostHeader) {
       return true;
     }
-    const configured = process.env.PUBLIC_APP_URL || process.env.PUBLIC_SOCKET_URL || '';
-    if (configured) {
-      const cfgUrl = new URL(configured);
-      if (cfgUrl.hostname.toLowerCase() === host) return true;
+    if (hostname === 'localhost' || hostname === '127.0.0.1') {
+      return true;
+    }
+    const configured = getConfiguredOrigins();
+    if (configured.some(cfg => cfg.origin === url.origin || cfg.host.toLowerCase() === url.host.toLowerCase())) {
+      return true;
     }
   } catch {
     return false;
@@ -147,19 +179,26 @@ export function verifyCookieMutationOrigin(req: Request, res: Response): boolean
   if (extractBearerToken(req)) return true;
   const cookies = parseCookieHeader(req.headers.cookie);
   if (!cookies[SESSION_COOKIE_NAME]) return true;
-  if (req.headers['x-requested-with'] === 'XMLHttpRequest') return true;
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
+
   const originHeader = String(req.headers.origin || '').trim();
-  if (originHeader && hostHeader) {
-    try {
-      if (new URL(originHeader).host.toLowerCase() === hostHeader) return true;
-    } catch {
-      // fall through
-    }
+  if (originHeader) {
+    if (isAllowedOrigin(originHeader, req)) return true;
+    res.status(403).json({ error: 'Cross-site cookie mutation rejected.' });
+    return false;
   }
+
+  const refererHeader = String(req.headers.referer || '').trim();
+  if (refererHeader) {
+    try {
+      const refOrigin = new URL(refererHeader).origin;
+      if (isAllowedOrigin(refOrigin, req)) return true;
+    } catch {
+      // Invalid referer falls through to 403
+    }
+    res.status(403).json({ error: 'Cross-site cookie mutation rejected.' });
+    return false;
+  }
+
   res.status(403).json({ error: 'Cross-site cookie mutation rejected.' });
   return false;
 }

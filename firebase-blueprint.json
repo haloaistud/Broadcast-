@@ -1,0 +1,283 @@
+{
+  "entities": {
+    "ProfileLinks": {
+      "title": "ProfileLinks",
+      "description": "Verified social and website links for a creator profile.",
+      "type": "object",
+      "properties": {
+        "website": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Sanitized HTTP/HTTPS personal website URL or empty string."
+        },
+        "twitter": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Sanitized HTTP/HTTPS X/Twitter profile URL or empty string."
+        },
+        "youtube": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Sanitized HTTP/HTTPS YouTube channel URL or empty string."
+        }
+      },
+      "required": ["website", "twitter", "youtube"]
+    },
+    "UserAccountPrivate": {
+      "title": "UserAccountPrivate",
+      "description": "Private user authentication and login state (strictly isolated PII document per authenticated UID).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this account record."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Verified primary account email address (PII)."
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "enum": ["google.com", "password"],
+          "description": "Firebase authentication provider identifier."
+        },
+        "rememberMe": {
+          "type": "boolean",
+          "description": "Whether persistent local browser session is enabled."
+        },
+        "profileCompleted": {
+          "type": "boolean",
+          "description": "Whether the creator has completed their public studio profile."
+        },
+        "loginCount": {
+          "type": "integer",
+          "description": "Total persisted sign-in sessions recorded for this account."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the most recent login."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp when the account record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last account metadata update."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "provider",
+        "rememberMe",
+        "profileCompleted",
+        "loginCount",
+        "lastLoginAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LoginEvent": {
+      "title": "LoginEvent",
+      "description": "Append-only authentication audit entry created on each user login.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID for this login event."
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "enum": ["google.com", "password"],
+          "description": "Sign-in provider used for this login event."
+        },
+        "rememberMe": {
+          "type": "boolean",
+          "description": "Session persistence preference chosen during login."
+        },
+        "userAgent": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Truncated browser user-agent string."
+        },
+        "loggedInAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when login occurred."
+        }
+      },
+      "required": ["uid", "provider", "rememberMe", "userAgent", "loggedInAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Public non-PII creator and participant profile card displayed in rooms, chat, and profile modals.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID corresponding to this public profile."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "description": "Public studio display name."
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 90,
+          "description": "Short creator headline shown in profile cards and room lists."
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Short public creator biography."
+        },
+        "favoriteTopic": {
+          "type": "string",
+          "maxLength": 40,
+          "enum": ["#LiveMusic", "#TechTalks", "#Podcasts", "#Gaming"],
+          "description": "Preferred studio topic tag."
+        },
+        "avatarColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Hex color accent for user avatar badge."
+        },
+        "links": {
+          "type": "object",
+          "$ref": "#/entities/ProfileLinks",
+          "description": "Social and website links."
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 20,
+          "enum": ["viewer", "broadcaster", "creator"],
+          "description": "Non-privileged public display role."
+        },
+        "isRegistered": {
+          "type": "boolean",
+          "description": "Indicates a registered verified profile."
+        },
+        "profileCompleted": {
+          "type": "boolean",
+          "description": "Indicates the creator profile fields are filled."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Explicit opt-in visibility flag for public profile reads."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last profile edit."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "tagline",
+        "bio",
+        "favoriteTopic",
+        "avatarColor",
+        "links",
+        "role",
+        "isRegistered",
+        "profileCompleted",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted admin role lookup record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin Firebase Auth UID."
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin privilege was recorded."
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "TestConnection": {
+      "title": "TestConnection",
+      "description": "Read-only connection verification document used during startup health check.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "Connectivity marker."
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccountPrivate"
+      },
+      "description": "Owner-only private login and account metadata containing user email (PII)."
+    },
+    "/users/{userId}/loginEvents/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/LoginEvent"
+      },
+      "description": "Owner-only append-only login audit events for each user session."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": {
+        "$ref": "#/entities/PublicProfile"
+      },
+      "description": "Non-PII public creator and listener profile cards viewable across studio rooms."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "RBAC admin allowlist collection checked by Firestore rules."
+    },
+    "/test/connection": {
+      "schema": {
+        "$ref": "#/entities/TestConnection"
+      },
+      "description": "Read-only startup connection probe document."
+    }
+  }
+}

@@ -18,7 +18,6 @@ export class RealPodcastAudioPlayer {
     if (!this.audio) {
       const el = new Audio();
       el.preload = 'metadata';
-      el.crossOrigin = 'anonymous';
       el.addEventListener('timeupdate', () => {
         this.callbacks.onTimeUpdate(Math.floor(el.currentTime || 0));
       });

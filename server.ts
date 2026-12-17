@@ -4,8 +4,8 @@ import { Server } from 'socket.io';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
-import { isAllowedOrigin } from './server/security';
-import { loadAllStoredData } from './server/store';
+import { extractBearerToken, isAllowedOrigin } from './server/security';
+import { loadAllStoredData, resolveAuthenticatedUserAsync } from './server/store';
 import { broadcastAnalyticsUpdate } from './server/realtime';
 import { createAuthRouter } from './server/routes/auth';
 import { createPodcastsRouter } from './server/routes/podcasts';
@@ -20,25 +20,47 @@ app.set('trust proxy', 1);
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: (origin, callback) => {
-      callback(null, isAllowedOrigin(origin));
-    },
-    methods: ['GET', 'POST'],
-    credentials: true,
+  allowRequest: (req, callback) => {
+    const allowed = isAllowedOrigin(req.headers.origin, req);
+    callback(allowed ? null : 'Origin not allowed', allowed);
   },
 });
 
-app.use(
+io.engine.use((req: Request, res: Response, next: NextFunction) => {
   cors({
     origin: (origin, callback) => {
-      callback(null, isAllowedOrigin(origin));
+      callback(null, isAllowedOrigin(origin, req));
+    },
+    methods: ['GET', 'POST'],
+    credentials: true,
+  })(req, res, next);
+});
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  cors({
+    origin: (origin, callback) => {
+      callback(null, isAllowedOrigin(origin, req));
     },
     credentials: true,
-  })
-);
+  })(req, res, next);
+});
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+app.use('/api', async (req: Request, _res: Response, next: NextFunction) => {
+  try {
+    const bearer = extractBearerToken(req);
+    if (bearer && bearer.includes('.')) {
+      const verified = await resolveAuthenticatedUserAsync(bearer);
+      if (verified) {
+        (req as any).verifiedUser = verified;
+      }
+    }
+  } catch {
+    // Non-fatal fallback to standard session check
+  }
+  next();
+});
 
 app.use('/api', createStudioRouter(io));
 app.use('/api', createAuthRouter(io));

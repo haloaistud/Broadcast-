@@ -72,20 +72,31 @@ export const AddPodcastModal: React.FC = () => {
 
   const toggleVoiceRecording = async () => {
     if (!recordingClip) {
+      if (typeof MediaRecorder === 'undefined') {
+        notify('Voice recording is not supported in this browser.', 'error');
+        return;
+      }
+      let micStream: MediaStream | null = null;
       try {
-        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         chunksRef.current = [];
         recordStartRef.current = Date.now();
-        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-          ? 'audio/webm;codecs=opus'
-          : 'audio/webm';
-        const recorder = new MediaRecorder(micStream, { mimeType: mime });
+        const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+        const supportedMime =
+          typeof MediaRecorder.isTypeSupported === 'function'
+            ? candidates.find(m => MediaRecorder.isTypeSupported(m))
+            : undefined;
+        const recorder = supportedMime
+          ? new MediaRecorder(micStream, { mimeType: supportedMime })
+          : new MediaRecorder(micStream);
+        const activeMicStream = micStream;
         recorder.ondataavailable = ev => {
           if (ev.data.size > 0) chunksRef.current.push(ev.data);
         };
         recorder.onstop = async () => {
-          micStream.getTracks().forEach(t => t.stop());
-          const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+          activeMicStream.getTracks().forEach(t => t.stop());
+          const resolvedMime = recorder.mimeType || supportedMime || 'audio/webm';
+          const blob = new Blob(chunksRef.current, { type: resolvedMime });
           const elapsed = Math.max(3, Math.round((Date.now() - recordStartRef.current) / 1000));
           setDurationSecondsExact(elapsed);
           setDurationMinutes(Math.max(1, Math.round(elapsed / 60)));
@@ -101,6 +112,9 @@ export const AddPodcastModal: React.FC = () => {
         recorder.start(500);
         setRecordingClip(true);
       } catch {
+        if (micStream) {
+          micStream.getTracks().forEach(t => t.stop());
+        }
         notify('Microphone permission unavailable for voice recording.', 'error');
       }
       return;

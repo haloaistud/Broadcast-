@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart2,
@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
+import { GoogleChatPanel } from './GoogleChatPanel';
 import { copyTextSafe, formatClockTime, formatDuration } from '../utils/format';
 import type { StreamSourceMode } from '../types/studio';
 
@@ -45,6 +46,7 @@ export const BroadcasterStudio: React.FC = () => {
     deleteDynamicChannel,
     localBroadcasterStream,
     isBroadcasting,
+    broadcastingChannelId,
     isPreviewingCamera,
     broadcasterMicMuted,
     broadcasterScreenSharing,
@@ -96,11 +98,17 @@ export const BroadcasterStudio: React.FC = () => {
 
   // Chat
   const [chatInput, setChatInput] = useState('');
+  const [chatTab, setChatTab] = useState<'room' | 'google'>('room');
 
   // Multi-stream RTMP verifier
   const [ytUrl, setYtUrl] = useState('rtmp://a.rtmp.youtube.com/live2');
   const [ytKey, setYtKey] = useState('');
   const [rtmpStatus, setRtmpStatus] = useState<string | null>(null);
+
+  const broadcastingChannel = useMemo(
+    () => channels.find(c => c.id === broadcastingChannelId) || activeChannel,
+    [channels, broadcastingChannelId, activeChannel]
+  );
 
   useEffect(() => {
     const el = localVideoRef.current;
@@ -120,20 +128,30 @@ export const BroadcasterStudio: React.FC = () => {
       setLowerThirdEnabled(Boolean(activeChannel.lowerThird?.enabled));
       setLowerThirdText(activeChannel.lowerThird?.text || '');
     }
-  }, [activeChannel, authUser?.displayName]);
+    // Only reset editor inputs when switching channels, not on viewer/reaction updates
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeChannel?.id]);
 
   useEffect(() => {
-    if (!isBroadcasting || !activeChannel?.startTime) {
+    if (!hostName && authUser?.displayName) {
+      setHostName(authUser.displayName);
+    }
+  }, [authUser?.displayName, hostName]);
+
+  useEffect(() => {
+    if (!isBroadcasting || !broadcastingChannel?.startTime) {
       setElapsedSec(0);
       return;
     }
     const tick = () => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - (activeChannel.startTime || Date.now())) / 1000)));
+      setElapsedSec(
+        Math.max(0, Math.floor((Date.now() - (broadcastingChannel.startTime || Date.now())) / 1000))
+      );
     };
     tick();
     const t = window.setInterval(tick, 1000);
     return () => window.clearInterval(t);
-  }, [isBroadcasting, activeChannel?.startTime]);
+  }, [isBroadcasting, broadcastingChannel?.startTime]);
 
   const handleStartOrStop = async () => {
     if (isBroadcasting) {
@@ -285,11 +303,11 @@ export const BroadcasterStudio: React.FC = () => {
                     <>
                       <span className="inline-flex items-center gap-1.5 text-red-400 font-bold">
                         <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
-                        ON AIR
+                        ON AIR{broadcastingChannel?.name ? ` · ${broadcastingChannel.name}` : ''}
                       </span>
                       <span>{formatDuration(elapsedSec)}</span>
-                      <span>{activeChannel?.viewerCount || 0} viewers</span>
-                      <span>{activeChannel?.reactionCount || 0} reactions</span>
+                      <span>{broadcastingChannel?.viewerCount || 0} viewers</span>
+                      <span>{broadcastingChannel?.reactionCount || 0} reactions</span>
                     </>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 text-amber-300 font-semibold">
@@ -349,7 +367,7 @@ export const BroadcasterStudio: React.FC = () => {
                 {lastRecordingUrl && !isRecording && (
                   <a
                     href={lastRecordingUrl}
-                    download={`broadcast-${Date.now()}.webm`}
+                    download="broadcast-recording.webm"
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -704,58 +722,102 @@ export const BroadcasterStudio: React.FC = () => {
             </form>
           </div>
 
-          {/* Broadcaster Chat Feed */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-72 overflow-hidden">
-            <div className="border-b border-white/[0.08] px-4 py-2.5 text-xs font-bold text-white">
-              Host Chat Room
+          {/* Broadcaster Chat Feed (Room Chat / Google Chat) */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-[460px] overflow-hidden">
+            <div className="border-b border-white/[0.08] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-white truncate">Host Chat</span>
+              <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#0B0F17] p-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setChatTab('room')}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    chatTab === 'room'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Room Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChatTab('google')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    chatTab === 'google'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span>Google Chat</span>
+                  {activeChannel?.googleChatSpace && (
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        chatTab === 'google' ? 'bg-white' : 'bg-emerald-400'
+                      }`}
+                    />
+                  )}
+                </button>
+              </div>
             </div>
-            <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2">
-              {messages.map(m => (
-                <div key={m.id} className="text-xs">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      m.senderId !== 'system' &&
-                      openUserProfile(m.senderProfileId || m.senderId, {
-                        displayName: m.username,
-                        avatarColor: m.senderAvatarColor,
-                      })
-                    }
-                    className="font-semibold text-indigo-300 hover:underline mr-1.5"
-                  >
-                    {m.username}:
-                  </button>
-                  <span className="text-slate-200">{m.text}</span>
-                  <span className="ml-1.5 text-[10px] text-slate-500 tabular-nums">
-                    {formatClockTime(m.timestamp)}
-                  </span>
+
+            {chatTab === 'google' ? (
+              <GoogleChatPanel mode="broadcaster" />
+            ) : (
+              <>
+                <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2">
+                  {messages.length === 0 ? (
+                    <p className="text-center text-xs text-slate-500 pt-10">
+                      No room messages yet. Say hello below.
+                    </p>
+                  ) : (
+                    messages.map(m => (
+                      <div key={m.id} className="text-xs">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            m.senderId !== 'system' &&
+                            openUserProfile(m.senderProfileId || m.senderId, {
+                              displayName: m.username,
+                              avatarColor: m.senderAvatarColor,
+                            })
+                          }
+                          className="font-semibold text-indigo-300 hover:underline mr-1.5"
+                        >
+                          {m.username}:
+                        </button>
+                        <span className="text-slate-200">{m.text}</span>
+                        <span className="ml-1.5 text-[10px] text-slate-500 tabular-nums">
+                          {formatClockTime(m.timestamp)}
+                        </span>
+                      </div>
+                    ))
+                  )}
                 </div>
-              ))}
-            </div>
-            <form
-              onSubmit={e => {
-                e.preventDefault();
-                if (!chatInput.trim()) return;
-                sendChatMessage(chatInput);
-                setChatInput('');
-              }}
-              className="border-t border-white/[0.08] p-2.5 flex gap-2"
-            >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={e => setChatInput(e.target.value)}
-                placeholder="Reply as host..."
-                className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                aria-label="Send host chat"
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
-              >
-                <Send className="h-3.5 w-3.5" />
-              </button>
-            </form>
+                <form
+                  onSubmit={e => {
+                    e.preventDefault();
+                    if (!chatInput.trim()) return;
+                    sendChatMessage(chatInput);
+                    setChatInput('');
+                  }}
+                  className="border-t border-white/[0.08] p-2.5 flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={e => setChatInput(e.target.value)}
+                    placeholder="Reply as host..."
+                    className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Send host chat"
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              </>
+            )}
           </div>
 
           {/* Multi-Stream RTMP Verifier */}

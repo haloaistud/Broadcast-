@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
+import { GoogleChatPanel } from './GoogleChatPanel';
 import {
   copyTextSafe,
   FALLBACK_COVER_DATA_URI,
@@ -156,6 +157,7 @@ export const ViewerStage: React.FC = () => {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [chatInput, setChatInput] = useState('');
+  const [chatTab, setChatTab] = useState<'room' | 'google'>('room');
   const [replyTo, setReplyTo] = useState<{ username: string; text: string } | null>(null);
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [copiedShare, setCopiedShare] = useState(false);
@@ -196,6 +198,17 @@ export const ViewerStage: React.FC = () => {
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  useEffect(() => {
+    if (
+      typeof document !== 'undefined' &&
+      document.pictureInPictureElement &&
+      document.pictureInPictureElement === stageVideoRef.current &&
+      !hasVisibleVideo
+    ) {
+      document.exitPictureInPicture().catch(() => {});
+    }
+  }, [hasVisibleVideo]);
 
   const toggleStageFullscreen = async () => {
     const container = stageContainerRef.current;
@@ -849,22 +862,65 @@ export const ViewerStage: React.FC = () => {
 
         {/* Right 4 Columns: Live Chat & Room Participants */}
         <div className="xl:col-span-4 rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-[640px] overflow-hidden">
-          <div className="border-b border-white/[0.08] px-4 py-3 flex items-center justify-between gap-2">
-            <div>
-              <h2 className="font-heading text-sm font-bold text-white">Live Chat</h2>
-              <p className="text-[11px] text-slate-400 tabular-nums">
-                {participants.length} in room · Click any name for profile
-              </p>
+          <div className="border-b border-white/[0.08] px-4 py-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="font-heading text-sm font-bold text-white">Live Chat</h2>
+                <p className="text-[11px] text-slate-400 tabular-nums truncate">
+                  {chatTab === 'room'
+                    ? `${participants.length} in room · Click any name for profile`
+                    : activeChannel?.googleChatSpace
+                    ? `Linked: ${activeChannel.googleChatSpace.displayName}`
+                    : 'Google Workspace Chat'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyTextSafe(window.location.href).then(ok => ok && notify('Room URL copied.', 'success'))}
+                aria-label="Copy room link"
+                className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-white shrink-0"
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => copyTextSafe(window.location.href).then(ok => ok && notify('Room URL copied.', 'success'))}
-              aria-label="Copy room link"
-              className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-white"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </button>
+
+            <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#0B0F17] p-0.5">
+              <button
+                type="button"
+                onClick={() => setChatTab('room')}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  chatTab === 'room'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Room Chat
+              </button>
+              <button
+                type="button"
+                onClick={() => setChatTab('google')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  chatTab === 'google'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <span>Google Chat</span>
+                {activeChannel?.googleChatSpace && (
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      chatTab === 'google' ? 'bg-white' : 'bg-emerald-400'
+                    }`}
+                  />
+                )}
+              </button>
+            </div>
           </div>
+
+          {chatTab === 'google' ? (
+            <GoogleChatPanel mode="viewer" />
+          ) : (
+            <>
 
           {/* Clickable active participants bar */}
           {participants.length > 0 && (
@@ -1041,6 +1097,8 @@ export const ViewerStage: React.FC = () => {
               </button>
             </form>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>

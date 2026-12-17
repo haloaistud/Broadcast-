@@ -8,6 +8,8 @@ import {
   persistChannels,
   podcastEpisodes,
   recordCompletedBroadcastSession,
+  resolveAuthenticatedUserAsync,
+  sanitizeGoogleChatSpace,
   serializeChannel,
 } from '../store';
 import { parseCookieHeader, SESSION_COOKIE_NAME } from '../security';
@@ -54,6 +56,7 @@ export function registerSocketHandlers(io: Server) {
       avatarColor: cookieUser?.avatarColor || '#64748b',
       authenticated: Boolean(cookieUser),
       profileCompleted: Boolean(cookieUser?.profileCompleted),
+      isAdmin: Boolean(cookieUser?.isAdmin),
       activeChannelId: defaultChannelId,
       broadcasterChannelId: null as string | null,
       connectedAt: new Date().toISOString(),
@@ -61,6 +64,7 @@ export function registerSocketHandlers(io: Server) {
 
     const hasCreatorProfile = () =>
       Boolean(socket.data?.authenticated && socket.data?.profileCompleted);
+    const isSocketAdmin = () => Boolean(hasCreatorProfile() && socket.data?.isAdmin);
 
     const stopSocketBroadcastIfAny = () => {
       const bcId = socket.data.broadcasterChannelId;
@@ -77,7 +81,7 @@ export function registerSocketHandlers(io: Server) {
               durationSeconds < 60
                 ? `${durationSeconds}s`
                 : `${Math.floor(durationSeconds / 60)}m ${durationSeconds % 60}s`,
-            peak_viewers: Math.max(ch.viewerIds.size, 1),
+            peak_viewers: Math.max(ch.peakViewers, ch.viewerIds.size, 1),
             channels: [ch.id],
             ended_at: new Date().toISOString(),
           });
@@ -85,6 +89,7 @@ export function registerSocketHandlers(io: Server) {
         ch.isLive = false;
         ch.broadcasterId = null;
         ch.startTime = null;
+        ch.peakViewers = 0;
         ch.activePoll = null;
         if (ch.slotType === 'main') {
           ch.hostName = '';
@@ -124,6 +129,9 @@ export function registerSocketHandlers(io: Server) {
       if (ch.broadcasterId !== socket.id) {
         ch.viewerIds.add(socket.id);
       }
+      if (ch.isLive) {
+        ch.peakViewers = Math.max(ch.peakViewers, ch.viewerIds.size);
+      }
 
       socket.emit('channel:joined', {
         channel: serializeChannel(ch),
@@ -145,10 +153,11 @@ export function registerSocketHandlers(io: Server) {
     socket.on(
       'auth:authenticate',
       safeHandler(async ({ token }: { token?: string } = {}) => {
-        const user = getAuthenticatedUserFromToken(token);
+        const user = await resolveAuthenticatedUserAsync(token);
         if (!user) {
           socket.data.authenticated = false;
           socket.data.profileCompleted = false;
+          socket.data.isAdmin = false;
           socket.data.userId = null;
           socket.data.avatarColor = '#64748b';
           socket.emit('auth:verified', {
@@ -161,6 +170,7 @@ export function registerSocketHandlers(io: Server) {
         socket.data.userId = user.id;
         socket.data.authenticated = true;
         socket.data.profileCompleted = user.profileCompleted;
+        socket.data.isAdmin = Boolean(user.isAdmin);
         socket.data.avatarColor = user.avatarColor || '#6366f1';
         if (user.displayName) {
           socket.data.username = user.displayName;
@@ -178,6 +188,7 @@ export function registerSocketHandlers(io: Server) {
             avatarColor: user.avatarColor,
             links: user.links,
             profileCompleted: user.profileCompleted,
+            isAdmin: Boolean(user.isAdmin),
             createdAt: user.createdAt,
           },
         });
@@ -196,6 +207,7 @@ export function registerSocketHandlers(io: Server) {
         socket.data.userId = null;
         socket.data.authenticated = false;
         socket.data.profileCompleted = false;
+        socket.data.isAdmin = false;
         socket.data.avatarColor = '#64748b';
         socket.data.role = 'viewer';
         socket.data.username = `Guest_${userCounter}`;
@@ -275,7 +287,17 @@ export function registerSocketHandlers(io: Server) {
           return;
         }
         const ch = channels.get(channelId)!;
-        if (ch.isLive && ch.broadcasterId && ch.broadcasterId !== socket.id) {
+        const isOwner =
+          ch.hostProfileId === socket.data.userId ||
+          ch.hostProfileId === socket.id ||
+          ch.broadcasterId === socket.id;
+        if (!isOwner && !isSocketAdmin()) {
+          socket.emit('serverError', {
+            message: 'Only the channel creator or an admin can delete this channel.',
+          });
+          return;
+        }
+        if (ch.isLive && ch.broadcasterId && ch.broadcasterId !== socket.id && !isSocketAdmin()) {
           socket.emit('serverError', {
             message: 'Cannot delete a channel currently broadcasting another host.',
           });
@@ -429,6 +451,7 @@ export function registerSocketHandlers(io: Server) {
         ch.broadcasterId = socket.id;
         ch.startTime = Date.now();
         ch.viewerIds.delete(socket.id);
+        ch.peakViewers = Math.max(1, ch.viewerIds.size);
         socket.data.broadcasterChannelId = ch.id;
         socket.join(`channel:${ch.id}`);
 
@@ -532,8 +555,25 @@ export function registerSocketHandlers(io: Server) {
             micMuted: Boolean(payload.audioChannels.micMuted ?? ch.audioChannels.micMuted),
           };
         }
+        let googleChatSpaceUpdated = false;
+        if (payload.googleChatSpace !== undefined) {
+          if (payload.googleChatSpace === null) {
+            ch.googleChatSpace = null;
+            googleChatSpaceUpdated = true;
+          } else {
+            const sanitizedSpace = sanitizeGoogleChatSpace(payload.googleChatSpace);
+            if (!sanitizedSpace) {
+              socket.emit('serverError', {
+                message: 'Invalid Google Chat space reference.',
+              });
+              return;
+            }
+            ch.googleChatSpace = sanitizedSpace;
+            googleChatSpaceUpdated = true;
+          }
+        }
 
-        if (ch.slotType === 'custom') persistChannels();
+        if (ch.slotType === 'custom' || googleChatSpaceUpdated) persistChannels();
         broadcastChannelsSync(io);
         io.emit('channel:updated', serializeChannel(ch));
       })
@@ -621,18 +661,40 @@ export function registerSocketHandlers(io: Server) {
       )
     );
 
+    const canSignalPeer = (targetSocketId: string, channelId?: string): boolean => {
+      if (!targetSocketId || targetSocketId === socket.id) return false;
+      const targetSocket = io.sockets.sockets.get(targetSocketId);
+      if (!targetSocket) return false;
+      if (channelId && channels.has(channelId)) {
+        const ch = channels.get(channelId)!;
+        if (ch.broadcasterId === socket.id || ch.broadcasterId === targetSocketId) {
+          return true;
+        }
+      }
+      for (const ch of channels.values()) {
+        if (
+          ch.isLive &&
+          ((ch.broadcasterId === socket.id && targetSocket.data?.activeChannelId === ch.id) ||
+            (ch.broadcasterId === targetSocketId && socket.data?.activeChannelId === ch.id))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     socket.on('offer', ({ to, description, channelId }: any = {}) => {
-      if (!to || !description) return;
+      if (!to || !description || !canSignalPeer(String(to), channelId)) return;
       io.to(to).emit('offer', { from: socket.id, description, channelId });
     });
 
     socket.on('answer', ({ to, description, channelId }: any = {}) => {
-      if (!to || !description) return;
+      if (!to || !description || !canSignalPeer(String(to), channelId)) return;
       io.to(to).emit('answer', { from: socket.id, description, channelId });
     });
 
     socket.on('ice-candidate', ({ to, candidate, channelId }: any = {}) => {
-      if (!to || !candidate) return;
+      if (!to || !candidate || !canSignalPeer(String(to), channelId)) return;
       io.to(to).emit('ice-candidate', { from: socket.id, candidate, channelId });
     });
 
@@ -743,18 +805,34 @@ export function registerSocketHandlers(io: Server) {
       })
     );
 
+    const canGuestSignalPeer = (targetSocketId: string, channelId?: string): boolean => {
+      if (!targetSocketId || targetSocketId === socket.id) return false;
+      const targetSocket = io.sockets.sockets.get(targetSocketId);
+      if (!targetSocket) return false;
+      const ch = channelId ? channels.get(channelId) : undefined;
+      if (ch) {
+        return ch.guests.has(socket.id) || ch.guests.has(targetSocketId);
+      }
+      for (const room of channels.values()) {
+        if (room.guests.has(socket.id) || room.guests.has(targetSocketId)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     socket.on('guest-offer', ({ to, description, channelId }: any = {}) => {
-      if (!to || !description) return;
+      if (!to || !description || !canGuestSignalPeer(String(to), channelId)) return;
       io.to(to).emit('guest-offer', { from: socket.id, description, channelId });
     });
 
     socket.on('guest-answer', ({ to, description, channelId }: any = {}) => {
-      if (!to || !description) return;
+      if (!to || !description || !canGuestSignalPeer(String(to), channelId)) return;
       io.to(to).emit('guest-answer', { from: socket.id, description, channelId });
     });
 
     socket.on('guest-ice-candidate', ({ to, candidate, channelId }: any = {}) => {
-      if (!to || !candidate) return;
+      if (!to || !candidate || !canGuestSignalPeer(String(to), channelId)) return;
       io.to(to).emit('guest-ice-candidate', { from: socket.id, candidate, channelId });
     });
 
@@ -847,6 +925,14 @@ export function registerSocketHandlers(io: Server) {
           channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
         const ch = channels.get(targetId);
         if (!ch) return;
+        const canPin =
+          ch.broadcasterId === socket.id ||
+          (ch.hostProfileId && ch.hostProfileId === socket.data.userId) ||
+          isSocketAdmin();
+        if (!canPin) {
+          socket.emit('serverError', { message: 'Only the channel host or an admin can pin messages.' });
+          return;
+        }
         ch.pinnedMessage = messageId ? ch.chatHistory.find(m => m.id === messageId) || null : null;
         io.to(`channel:${ch.id}`).emit('channel:pinned', {
           channelId: ch.id,
@@ -893,7 +979,13 @@ export function registerSocketHandlers(io: Server) {
           const targetId =
             channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
           const ch = channels.get(targetId);
-          if (ch && (ch.broadcasterId === socket.id || !ch.broadcasterId)) {
+          const canManagePoll =
+            ch &&
+            (ch.broadcasterId === socket.id ||
+              (!ch.broadcasterId &&
+                (ch.hostProfileId === socket.data.userId || ch.slotType === 'main' || isSocketAdmin())) ||
+              isSocketAdmin());
+          if (ch && canManagePoll) {
             ch.activePoll = {
               question: String(question).trim().slice(0, 140),
               options: options.slice(0, 6).map(opt => ({ text: String(opt).trim().slice(0, 80), votes: 0 })),
@@ -950,7 +1042,13 @@ export function registerSocketHandlers(io: Server) {
         const targetId =
           channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
         const ch = channels.get(targetId);
-        if (ch && (ch.broadcasterId === socket.id || !ch.broadcasterId)) {
+        const canClosePoll =
+          ch &&
+          (ch.broadcasterId === socket.id ||
+            (!ch.broadcasterId &&
+              (ch.hostProfileId === socket.data.userId || ch.slotType === 'main' || isSocketAdmin())) ||
+            isSocketAdmin());
+        if (ch && canClosePoll) {
           ch.activePoll = null;
           io.to(`channel:${ch.id}`).emit('pollClosed', { channelId: ch.id });
           const sysMsg: ChatMessage = {
@@ -978,6 +1076,12 @@ export function registerSocketHandlers(io: Server) {
           socket.emit('auth:required', {
             requestedRole: 'admin',
             message: 'Log in and create a profile to perform Admin actions.',
+          });
+          return;
+        }
+        if (!isSocketAdmin()) {
+          socket.emit('serverError', {
+            message: 'Only platform administrators can perform moderation actions.',
           });
           return;
         }
