@@ -257,7 +257,11 @@ export async function validatePublicFetchUrl(rawUrl: string): Promise<URL> {
 }
 
 export function resolveConfinedMediaPath(mediaDir: string, filename: string): string | null {
-  const cleanName = path.basename(String(filename || '').trim());
+  const raw = String(filename || '').trim();
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('..')) {
+    return null;
+  }
+  const cleanName = path.basename(raw);
   if (!/^[a-zA-Z0-9._-]+$/.test(cleanName)) {
     return null;
   }

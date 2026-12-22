@@ -1,13 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Check,
-  Copy,
   Headphones,
   Maximize,
   Mic,
   MicOff,
   Minimize,
+  Pause,
   PictureInPicture2,
   Pin,
   PinOff,
@@ -22,12 +21,22 @@ import {
   Video,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
-import { GoogleChatPanel } from './GoogleChatPanel';
 import {
-  copyTextSafe,
+  CompactSidebarPollBanner,
+  HighlightedQABanner,
+} from './PollAndQAWidget';
+
+const PollAndQAWidget = lazy(() =>
+  import('./PollAndQAWidget').then(m => ({ default: m.PollAndQAWidget }))
+);
+const PodcastChannelsSection = lazy(() =>
+  import('./PodcastChannelsSection').then(m => ({ default: m.PodcastChannelsSection }))
+);
+import {
   FALLBACK_COVER_DATA_URI,
   formatClockTime,
   formatDuration,
@@ -65,7 +74,7 @@ const GuestVideoCard: React.FC<{
         audioRef.current.play().catch(() => {});
       }
     }
-  }, [stream, isSelf]);
+  }, [stream, isSelf, mode]);
 
   return (
     <div className="rounded-lg border border-white/[0.08] bg-[#0B0F17] p-2.5 flex items-center gap-3">
@@ -134,7 +143,7 @@ export const ViewerStage: React.FC = () => {
     emitTyping,
     pinMessage,
     sendReaction,
-    submitVote,
+    qaQuestions,
     guestJoined,
     guestMode,
     guestMuted,
@@ -146,9 +155,21 @@ export const ViewerStage: React.FC = () => {
     socketId,
     hasCreatorProfile,
     openUserProfile,
+    openInviteModal,
     participants,
     episodes,
     togglePodcastPlayback,
+    isPodcastPlaying,
+    activePlayingAudioUrl,
+    podcastPositionSec,
+    podcastDurationOverrideSec,
+    seekPodcast,
+    setPodcastVolume,
+    playExternalAudio,
+    clearCuedAudioFromChannel,
+    lastFiredStinger,
+    moderationState,
+    reportUxFriction,
     notify,
   } = useStudio();
 
@@ -157,12 +178,13 @@ export const ViewerStage: React.FC = () => {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [chatInput, setChatInput] = useState('');
-  const [chatTab, setChatTab] = useState<'room' | 'google'>('room');
+  const [chatTab, setChatTab] = useState<'room' | 'engage'>('room');
   const [replyTo, setReplyTo] = useState<{ username: string; text: string } | null>(null);
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
-  const [copiedShare, setCopiedShare] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const reconnectClicksRef = useRef<number[]>([]);
 
   const effectiveMuted = stageMuted || isSelfBroadcastingActiveChannel;
   const hasVisibleVideo = Boolean(
@@ -170,6 +192,11 @@ export const ViewerStage: React.FC = () => {
       preferredMediaChannel === 'video' &&
       effectiveStageStream.getVideoTracks().some(t => t.readyState === 'live')
   );
+  const openQACount = useMemo(
+    () => qaQuestions.filter(q => q.status !== 'answered').length,
+    [qaQuestions]
+  );
+  const engageBadgeCount = openQACount + (activeChannel?.activePoll ? 1 : 0);
 
   // Sync WebRTC stream onto persistent <video> element without re-triggering on slider ticks
   useEffect(() => {
@@ -258,6 +285,52 @@ export const ViewerStage: React.FC = () => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  const muteRemainingSec =
+    moderationState?.mutedUntil && moderationState.mutedUntil > nowMs
+      ? Math.max(1, Math.ceil((moderationState.mutedUntil - nowMs) / 1000))
+      : 0;
+  const slowModeRemainingSec =
+    moderationState &&
+    moderationState.slowModeSec > 0 &&
+    moderationState.slowModeUntil &&
+    moderationState.slowModeUntil > nowMs &&
+    moderationState.lastSentAt
+      ? Math.max(
+          0,
+          Math.ceil(
+            (moderationState.lastSentAt + moderationState.slowModeSec * 1000 - nowMs) / 1000
+          )
+        )
+      : 0;
+
+  useEffect(() => {
+    if (moderationState) {
+      setNowMs(Date.now());
+    }
+  }, [moderationState]);
+
+  useEffect(() => {
+    if (muteRemainingSec === 0 && slowModeRemainingSec === 0) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(t);
+  }, [muteRemainingSec, slowModeRemainingSec, moderationState?.mutedUntil, moderationState?.lastSentAt]);
+
+  const handleReconnectClick = () => {
+    const now = Date.now();
+    reconnectClicksRef.current = [...reconnectClicksRef.current.filter(t => now - t < 6000), now];
+    if (reconnectClicksRef.current.length >= 3) {
+      reconnectClicksRef.current = [];
+      reportUxFriction({
+        screen: 'stage',
+        intent: 'reconnect_stream',
+        dropOffStep: 'repeated_reconnect_clicks',
+        resolution: 'inline_tip_shown',
+        triggerType: 'rage_click',
+      });
+    }
+    reconnectViewerStream();
+  };
+
   const otherChannels = useMemo(
     () => channels.filter(c => c.id !== activeChannelId),
     [channels, activeChannelId]
@@ -274,18 +347,8 @@ export const ViewerStage: React.FC = () => {
     emitTyping(false);
   };
 
-  const handleCopyShareLink = async () => {
-    const shareUrl = `${window.location.origin}/?channel=${encodeURIComponent(activeChannelId)}`;
-    const ok = await copyTextSafe(shareUrl);
-    if (ok) {
-      setCopiedShare(true);
-      notify('Channel link copied to clipboard.', 'success');
-      window.setTimeout(() => setCopiedShare(false), 2000);
-    }
-  };
-
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Compact Workspace Sub-Nav & Video / Audio Channel Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#111827] p-1">
@@ -343,6 +406,12 @@ export const ViewerStage: React.FC = () => {
           >
             <Headphones className="h-3.5 w-3.5 text-amber-400" />
             Audio Channel
+            {activeChannel?.cuedAudio && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
+                aria-label="Audio broadcast cued"
+              />
+            )}
           </button>
         </div>
       </div>
@@ -394,39 +463,164 @@ export const ViewerStage: React.FC = () => {
                 }
               />
 
-              {!hasVisibleVideo && (
-                <div className="flex flex-col items-center justify-center px-6 text-center max-w-md">
-                  <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111827]">
-                    {preferredMediaChannel === 'audio' ? (
-                      <Headphones className="h-6 w-6 text-amber-400" />
-                    ) : (
-                      <Radio className={`h-6 w-6 ${activeChannel?.isLive ? 'text-red-400' : 'text-indigo-400'}`} />
+              {!hasVisibleVideo ? (
+                activeChannel?.cuedAudio && (preferredMediaChannel === 'audio' || !activeChannel.isLive) ? (
+                  (() => {
+                    const cued = activeChannel.cuedAudio!;
+                    const isCuedPlaying =
+                      isPodcastPlaying && activePlayingAudioUrl === cued.audioUrl;
+                    const durationSec = Math.max(
+                      1,
+                      podcastDurationOverrideSec && activePlayingAudioUrl === cued.audioUrl
+                        ? podcastDurationOverrideSec
+                        : cued.durationSeconds || 1
+                    );
+                    const currentSec =
+                      activePlayingAudioUrl === cued.audioUrl
+                        ? Math.min(durationSec, Math.max(0, podcastPositionSec))
+                        : 0;
+
+                    return (
+                      <div className="flex w-full max-w-2xl flex-col gap-4 px-5 py-6 sm:flex-row sm:items-center sm:px-8">
+                        <div className="relative mx-auto shrink-0 sm:mx-0">
+                          <img
+                            src={cued.coverUrl || FALLBACK_COVER_DATA_URI}
+                            alt={`${cued.showName} artwork`}
+                            referrerPolicy="no-referrer"
+                            onError={e => {
+                              e.currentTarget.src = FALLBACK_COVER_DATA_URI;
+                            }}
+                            className={`h-24 w-24 rounded-xl border object-cover sm:h-28 sm:w-28 ${
+                              isCuedPlaying
+                                ? 'border-amber-400/70 shadow-[0_0_24px_rgba(245,158,11,0.28)]'
+                                : 'border-white/10'
+                            }`}
+                          />
+                          {isCuedPlaying && (
+                            <span className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 rounded border border-amber-400/40 bg-[#0B0F17] px-1.5 py-px font-mono text-[9px] font-semibold text-amber-300">
+                              ON AIR
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
+                          <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+                            <span className="inline-flex items-center gap-1.5 rounded border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                              <Radio className="h-3 w-3" />
+                              {isCuedPlaying ? 'AUDIO BROADCAST LIVE' : 'CUED AUDIO BROADCAST'}
+                            </span>
+                            <span className="text-[11px] text-slate-400 truncate">
+                              {cued.showName} · Cued by {cued.cuedBy}
+                            </span>
+                          </div>
+
+                          <h2 className="font-heading text-base font-bold text-white line-clamp-2 sm:text-lg">
+                            {cued.title}
+                          </h2>
+
+                          {/* Progress / Seek Bar */}
+                          <div className="space-y-1">
+                            <input
+                              type="range"
+                              min={0}
+                              max={durationSec}
+                              value={currentSec}
+                              onChange={e => {
+                                if (activePlayingAudioUrl === cued.audioUrl) {
+                                  seekPodcast(Number(e.target.value));
+                                }
+                              }}
+                              aria-label="Cued audio broadcast position"
+                              className="w-full accent-amber-400"
+                            />
+                            <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+                              <span>{formatDuration(currentSec)}</span>
+                              <span>{cued.durationSeconds > 0 ? formatDuration(durationSec) : 'LIVE'}</span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreferredMediaChannel('audio');
+                                playExternalAudio({
+                                  id: cued.id,
+                                  title: cued.title,
+                                  showName: cued.showName,
+                                  audioUrl: cued.audioUrl,
+                                  coverUrl: cued.coverUrl,
+                                  durationSeconds: cued.durationSeconds,
+                                });
+                              }}
+                              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                                isCuedPlaying
+                                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                  : 'bg-white text-slate-950 hover:bg-slate-200'
+                              }`}
+                            >
+                              {isCuedPlaying ? (
+                                <>
+                                  <Pause className="h-3.5 w-3.5" />
+                                  Pause Broadcast
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="h-3.5 w-3.5" />
+                                  Play Audio Broadcast
+                                </>
+                              )}
+                            </button>
+
+                            {hasCreatorProfile && (
+                              <button
+                                type="button"
+                                onClick={() => clearCuedAudioFromChannel(activeChannel.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs text-slate-300 hover:border-red-400/40 hover:text-red-300"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                                Clear Cue
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="flex flex-col items-center justify-center px-6 text-center max-w-md">
+                    <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111827]">
+                      {preferredMediaChannel === 'audio' ? (
+                        <Headphones className="h-6 w-6 text-amber-400" />
+                      ) : (
+                        <Radio className={`h-6 w-6 ${activeChannel?.isLive ? 'text-red-400' : 'text-indigo-400'}`} />
+                      )}
+                    </div>
+                    <h2 className="font-heading text-lg font-bold text-white">
+                      {activeChannel?.isLive
+                        ? preferredMediaChannel === 'audio'
+                          ? 'Audio Channel Focus Active'
+                          : 'Connecting Video Feed...'
+                        : `${activeChannel?.name || 'Main Channel'} Ready`}
+                    </h2>
+                    <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                      {activeChannel?.isLive
+                        ? `${activeChannel.hostName || 'Broadcaster'} is live now (${streamDiagnostics.viewerPeerState}). Use the volume slider below or click Reconnect Feed if video is delayed.`
+                        : 'No live broadcast is active on this channel yet. Open Broadcaster Studio to go live, or cue a podcast channel below onto the Audio Channel.'}
+                    </p>
+                    {activeChannel?.isLive && activeChannel.broadcasterId && !isSelfBroadcastingActiveChannel && (
+                      <button
+                        type="button"
+                        onClick={handleReconnectClick}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Reconnect Video Feed
+                      </button>
                     )}
                   </div>
-                  <h2 className="font-heading text-lg font-bold text-white">
-                    {activeChannel?.isLive
-                      ? preferredMediaChannel === 'audio'
-                        ? 'Audio Channel Focus Active'
-                        : 'Connecting Video Feed...'
-                      : `${activeChannel?.name || 'Main Channel'} Ready`}
-                  </h2>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                    {activeChannel?.isLive
-                      ? `${activeChannel.hostName || 'Broadcaster'} is live now (${streamDiagnostics.viewerPeerState}). Use the volume slider below or click Reconnect Feed if video is delayed.`
-                      : 'No live broadcast is active on this channel yet. Log in to Broadcaster Studio to go live, or browse the Podcast Catalog.'}
-                  </p>
-                  {activeChannel?.isLive && !isSelfBroadcastingActiveChannel && (
-                    <button
-                      type="button"
-                      onClick={reconnectViewerStream}
-                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Reconnect Video Feed
-                    </button>
-                  )}
-                </div>
-              )}
+                )
+              ) : null}
 
               {/* Top Overlay Scrim */}
               <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/75 to-transparent" />
@@ -436,6 +630,21 @@ export const ViewerStage: React.FC = () => {
                     <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600/95 px-2 py-0.5 text-[11px] font-bold text-white">
                       <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
                       LIVE
+                    </span>
+                  ) : activeChannel?.cuedAudio ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/90 px-2 py-0.5 text-[11px] font-bold text-slate-950">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full bg-slate-950 ${
+                          isPodcastPlaying &&
+                          activePlayingAudioUrl === activeChannel.cuedAudio.audioUrl
+                            ? 'animate-pulse'
+                            : ''
+                        }`}
+                      />
+                      {isPodcastPlaying &&
+                      activePlayingAudioUrl === activeChannel.cuedAudio.audioUrl
+                        ? 'ON AIR'
+                        : 'CUED'}
                     </span>
                   ) : (
                     <span className="rounded-md bg-slate-800/90 px-2 py-0.5 text-[11px] font-medium text-slate-300">
@@ -448,6 +657,12 @@ export const ViewerStage: React.FC = () => {
                   {isSelfBroadcastingActiveChannel && (
                     <span className="rounded bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                       Your Broadcast
+                    </span>
+                  )}
+                  {lastFiredStinger && (
+                    <span className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950 animate-pulse shrink-0">
+                      <Radio className="h-3 w-3" />
+                      SFX: {lastFiredStinger.label}
                     </span>
                   )}
                 </div>
@@ -465,7 +680,7 @@ export const ViewerStage: React.FC = () => {
               {/* Lower Third Banner */}
               {activeChannel?.lowerThird?.enabled && activeChannel.lowerThird.text && (
                 <div className="absolute bottom-14 left-4 right-4 max-w-lg rounded-lg border border-white/15 bg-black/75 px-3.5 py-2 backdrop-blur-md">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-400">
+                  <div className="text-[10px] font-semibold text-amber-400">
                     On Air
                   </div>
                   <div className="text-xs font-semibold text-white truncate">
@@ -552,6 +767,7 @@ export const ViewerStage: React.FC = () => {
                     onChange={e => {
                       const val = Number(e.target.value);
                       setViewerAudioLevel(val);
+                      setPodcastVolume(val);
                       if (val > 0 && stageMuted) setStageMuted(false);
                     }}
                     aria-label="Audio channel volume"
@@ -611,11 +827,11 @@ export const ViewerStage: React.FC = () => {
 
                 <button
                   type="button"
-                  onClick={handleCopyShareLink}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
+                  onClick={() => openInviteModal(activeChannelId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
                 >
-                  {copiedShare ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Share2 className="h-3.5 w-3.5" />}
-                  {copiedShare ? 'Copied' : 'Share'}
+                  <Share2 className="h-3.5 w-3.5" />
+                  Invite
                 </button>
               </div>
             </div>
@@ -640,7 +856,7 @@ export const ViewerStage: React.FC = () => {
                     <span className="text-red-400 font-sans">{streamDiagnostics.lastError}</span>
                   )}
                 </div>
-                {activeChannel?.isLive && !isSelfBroadcastingActiveChannel && (
+                {activeChannel?.isLive && activeChannel.broadcasterId && !isSelfBroadcastingActiveChannel && (
                   <button
                     type="button"
                     onClick={reconnectViewerStream}
@@ -675,47 +891,6 @@ export const ViewerStage: React.FC = () => {
               </p>
             </div>
           </div>
-
-          {/* Active Poll Banner */}
-          {activeChannel?.activePoll && (
-            <div className="rounded-xl border border-indigo-400/30 bg-[#111827] p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-heading text-sm font-bold text-white">
-                  Live Poll: {activeChannel.activePoll.question}
-                </h3>
-                <span className="text-xs text-slate-400 tabular-nums">
-                  {activeChannel.activePoll.totalVotes} votes
-                </span>
-              </div>
-              <div className="space-y-2">
-                {activeChannel.activePoll.options.map((opt, idx) => {
-                  const pct =
-                    activeChannel.activePoll!.totalVotes > 0
-                      ? Math.round((opt.votes / activeChannel.activePoll!.totalVotes) * 100)
-                      : 0;
-                  return (
-                    <button
-                      key={`${opt.text}-${idx}`}
-                      type="button"
-                      onClick={() => submitVote(idx)}
-                      className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-left text-xs text-white hover:border-indigo-400/50 transition"
-                    >
-                      <div
-                        className="absolute inset-y-0 left-0 bg-indigo-500/20"
-                        style={{ width: `${pct}%` }}
-                      />
-                      <div className="relative flex items-center justify-between gap-2">
-                        <span className="font-medium">{opt.text}</span>
-                        <span className="font-mono text-[11px] text-indigo-300 tabular-nums">
-                          {pct}% ({opt.votes})
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
           {/* Guest Co-Host Panel */}
           <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4 space-y-3">
@@ -826,6 +1001,8 @@ export const ViewerStage: React.FC = () => {
                       <img
                         src={ep.coverUrl}
                         alt={ep.title}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         onError={e => {
                           e.currentTarget.src = FALLBACK_COVER_DATA_URI;
@@ -869,18 +1046,18 @@ export const ViewerStage: React.FC = () => {
                 <p className="text-[11px] text-slate-400 tabular-nums truncate">
                   {chatTab === 'room'
                     ? `${participants.length} in room · Click any name for profile`
-                    : activeChannel?.googleChatSpace
-                    ? `Linked: ${activeChannel.googleChatSpace.displayName}`
-                    : 'Google Workspace Chat'}
+                    : activeChannel?.activePoll
+                    ? 'Live poll active · Submit & upvote questions'
+                    : 'Live polls & audience Q&A'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => copyTextSafe(window.location.href).then(ok => ok && notify('Room URL copied.', 'success'))}
-                aria-label="Copy room link"
+                onClick={() => openInviteModal(activeChannelId)}
+                aria-label="Invite and share room"
                 className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-white shrink-0"
               >
-                <Copy className="h-3.5 w-3.5" />
+                <Share2 className="h-3.5 w-3.5" />
               </button>
             </div>
 
@@ -888,37 +1065,43 @@ export const ViewerStage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setChatTab('room')}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
                   chatTab === 'room'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Room Chat
+                Chat
               </button>
               <button
                 type="button"
-                onClick={() => setChatTab('google')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                  chatTab === 'google'
-                    ? 'bg-emerald-600 text-white'
+                onClick={() => setChatTab('engage')}
+                className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                  chatTab === 'engage'
+                    ? 'bg-indigo-600 text-white'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                <span>Google Chat</span>
-                {activeChannel?.googleChatSpace && (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      chatTab === 'google' ? 'bg-white' : 'bg-emerald-400'
-                    }`}
-                  />
+                <span>Polls &amp; Q&amp;A</span>
+                {engageBadgeCount > 0 && (
+                  <span className="font-mono text-[10px] tabular-nums opacity-85">
+                    ({engageBadgeCount})
+                  </span>
                 )}
               </button>
             </div>
           </div>
 
-          {chatTab === 'google' ? (
-            <GoogleChatPanel mode="viewer" />
+          {chatTab === 'engage' ? (
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                  Loading polls &amp; Q&amp;A...
+                </div>
+              }
+            >
+              <PollAndQAWidget mode="viewer" />
+            </Suspense>
           ) : (
             <>
 
@@ -945,6 +1128,11 @@ export const ViewerStage: React.FC = () => {
                     style={{ backgroundColor: p.avatarColor || '#6366f1' }}
                   />
                   <span>{p.username}</span>
+                  {p.isBot && (
+                    <span className="rounded border border-white/10 bg-[#0B0F17] px-1 py-px text-[9px] font-medium text-slate-400">
+                      Bot
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -954,9 +1142,9 @@ export const ViewerStage: React.FC = () => {
           {activeChannel?.pinnedMessage && (
             <div className="border-b border-amber-400/20 bg-amber-500/10 px-3.5 py-2 flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+                <div className="text-[10px] font-semibold text-amber-300 flex items-center gap-1">
                   <Pin className="h-3 w-3" />
-                  Pinned by Host
+                  Pinned by host
                 </div>
                 <p className="text-xs text-slate-100 truncate">
                   <span className="font-semibold">{activeChannel.pinnedMessage.username}:</span>{' '}
@@ -975,6 +1163,9 @@ export const ViewerStage: React.FC = () => {
               )}
             </div>
           )}
+
+          <CompactSidebarPollBanner onOpenFull={() => setChatTab('engage')} />
+          <HighlightedQABanner onOpenQA={() => setChatTab('engage')} />
 
           {/* Chat Feed */}
           <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5">
@@ -1003,15 +1194,26 @@ export const ViewerStage: React.FC = () => {
                       </div>
                     )}
                     <div className="flex items-center justify-between gap-2">
-                      <UserAvatarBadge
-                        profileId={msg.senderProfileId || msg.senderId}
-                        name={msg.username}
-                        avatarColor={msg.senderAvatarColor}
-                        size="xs"
-                        nameClassName={`text-xs font-semibold ${
-                          msg.type === 'broadcaster' ? 'text-amber-300' : 'text-indigo-300'
-                        }`}
-                      />
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <UserAvatarBadge
+                          profileId={msg.senderProfileId || msg.senderId}
+                          name={msg.username}
+                          avatarColor={msg.senderAvatarColor}
+                          size="xs"
+                          nameClassName={`text-xs font-semibold ${
+                            msg.type === 'broadcaster'
+                              ? 'text-amber-300'
+                              : msg.isBot
+                              ? 'text-slate-200'
+                              : 'text-indigo-300'
+                          }`}
+                        />
+                        {msg.isBot && (
+                          <span className="rounded border border-white/10 bg-[#111827] px-1 py-px text-[9px] font-medium text-slate-400 shrink-0">
+                            Bot
+                          </span>
+                        )}
+                      </div>
 
                       <div className="flex items-center gap-1 opacity-70 group-hover:opacity-100 shrink-0">
                         <span className="text-[10px] text-slate-500 tabular-nums">
@@ -1077,21 +1279,37 @@ export const ViewerStage: React.FC = () => {
               ))}
             </div>
 
+            {(muteRemainingSec > 0 || slowModeRemainingSec > 0) && (
+              <div className="text-[11px] text-amber-300 tabular-nums">
+                {muteRemainingSec > 0
+                  ? `Temporarily muted (${muteRemainingSec}s remaining)`
+                  : `Slow mode active · Wait ${slowModeRemainingSec}s`}
+              </div>
+            )}
+
             <form onSubmit={handleSendChat} className="flex gap-2">
               <input
                 type="text"
                 value={chatInput}
+                disabled={muteRemainingSec > 0}
                 onChange={e => {
                   setChatInput(e.target.value);
                   emitTyping(e.target.value.length > 0);
                 }}
-                placeholder="Send a message..."
-                className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                placeholder={
+                  muteRemainingSec > 0
+                    ? `Muted (${muteRemainingSec}s)...`
+                    : slowModeRemainingSec > 0
+                    ? `Slow mode (${slowModeRemainingSec}s)...`
+                    : 'Send a message...'
+                }
+                className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
               />
               <button
                 type="submit"
+                disabled={muteRemainingSec > 0 || slowModeRemainingSec > 0}
                 aria-label="Send message"
-                className="inline-flex items-center justify-center rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 shrink-0"
+                className="inline-flex items-center justify-center rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-45 shrink-0"
               >
                 <Send className="h-3.5 w-3.5" />
               </button>
@@ -1101,6 +1319,15 @@ export const ViewerStage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Real RSS Podcast Channels */}
+      <Suspense
+        fallback={
+          <div className="h-36 animate-pulse rounded-xl border border-white/[0.06] bg-[#111827]" />
+        }
+      >
+        <PodcastChannelsSection />
+      </Suspense>
     </div>
   );
 };

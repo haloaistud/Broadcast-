@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import {
   BookmarkPlus,
   Heart,
@@ -23,6 +23,13 @@ import {
   formatDuration,
   formatShortMinutes,
 } from '../utils/format';
+
+const PodcastChannelsSection = lazy(() =>
+  import('./PodcastChannelsSection').then(m => ({ default: m.PodcastChannelsSection }))
+);
+const FloatingAudioCueBar = lazy(() =>
+  import('./FloatingAudioCueBar').then(m => ({ default: m.FloatingAudioCueBar }))
+);
 
 const PODCAST_TOPICS = ['all', '#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming'];
 
@@ -69,6 +76,7 @@ export const PodcastStudio: React.FC = () => {
   const [importingRss, setImportingRss] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [savingToPlaylistEpId, setSavingToPlaylistEpId] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(8);
 
   const handleCreatePlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,7 +116,7 @@ export const PodcastStudio: React.FC = () => {
       : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-28">
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
@@ -206,6 +214,15 @@ export const PodcastStudio: React.FC = () => {
           </div>
         </form>
       )}
+
+      {/* Real RSS Podcast Channels */}
+      <Suspense
+        fallback={
+          <div className="h-36 animate-pulse rounded-xl border border-white/[0.06] bg-[#111827]" />
+        }
+      >
+        <PodcastChannelsSection />
+      </Suspense>
 
       {/* 4-KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -375,7 +392,7 @@ export const PodcastStudio: React.FC = () => {
                 <p className="text-xs text-slate-300">
                   {podcastSearch || podcastTopic !== 'all' || activePlaylistId !== 'all'
                     ? 'No episodes match your current search or playlist filter.'
-                    : 'Your Podcast Catalog starts empty (zero mock episodes). Import a real RSS feed or publish/record an episode.'}
+                    : 'Your saved catalog is empty. Import episodes from a public RSS feed, save from a channel above, or publish your own episode.'}
                 </p>
                 {!podcastSearch && podcastTopic === 'all' && activePlaylistId === 'all' && (
                   <div className="flex flex-wrap items-center justify-center gap-2">
@@ -412,7 +429,7 @@ export const PodcastStudio: React.FC = () => {
               </div>
             ) : (
               <div className="divide-y divide-white/[0.06]">
-                {episodes.map(ep => {
+                {episodes.slice(0, visibleCount).map(ep => {
                   const isSelected = selectedEpisode?.id === ep.id;
                   const isPlayingThis = isSelected && isPodcastPlaying;
                   const commentCount = ep.comments?.length || 0;
@@ -430,6 +447,8 @@ export const PodcastStudio: React.FC = () => {
                           <img
                             src={ep.coverUrl}
                             alt={ep.title}
+                            loading="lazy"
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             onError={e => {
                               e.currentTarget.src = FALLBACK_COVER_DATA_URI;
@@ -500,8 +519,8 @@ export const PodcastStudio: React.FC = () => {
 
                           {savingToPlaylistEpId === ep.id && (
                             <div className="absolute right-0 bottom-full mb-1.5 z-30 w-52 rounded-lg border border-white/15 bg-[#161E2E] p-2 shadow-xl">
-                              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                                Save to Playlist
+                              <div className="px-2 py-1 text-[10px] font-semibold text-slate-400">
+                                Save to playlist
                               </div>
                               {playlists.length === 0 ? (
                                 <button
@@ -553,6 +572,17 @@ export const PodcastStudio: React.FC = () => {
                     </div>
                   );
                 })}
+                {episodes.length > visibleCount && (
+                  <div className="p-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount(prev => prev + 8)}
+                      className="rounded-lg border border-white/[0.08] bg-[#0B0F17] px-4 py-1.5 text-xs font-medium text-indigo-300 transition hover:border-white/20 hover:text-indigo-200"
+                    >
+                      Load more ({episodes.length - visibleCount} remaining)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -567,6 +597,8 @@ export const PodcastStudio: React.FC = () => {
                 <img
                   src={selectedEpisode.coverUrl}
                   alt={selectedEpisode.title}
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
                   onError={e => {
                     e.currentTarget.src = FALLBACK_COVER_DATA_URI;
@@ -658,7 +690,7 @@ export const PodcastStudio: React.FC = () => {
 
               {/* Chapters */}
               <div>
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                <h3 className="text-[11px] font-semibold text-slate-400 mb-2">
                   Chapters
                 </h3>
                 <div className="space-y-1">
@@ -680,8 +712,8 @@ export const PodcastStudio: React.FC = () => {
 
               {/* Transcript Excerpt */}
               <div className="rounded-lg border border-white/[0.06] bg-[#0B0F17]/70 p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
-                  Transcript Excerpt
+                <div className="text-[11px] font-semibold text-slate-400 mb-1">
+                  Transcript excerpt
                 </div>
                 <p className="text-xs italic leading-relaxed text-slate-300">
                   “{selectedEpisode.transcriptExcerpt}”
@@ -754,6 +786,11 @@ export const PodcastStudio: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Dedicated Floating Audio Cue Preview & Live Stinger Player Bar */}
+      <Suspense fallback={null}>
+        <FloatingAudioCueBar />
+      </Suspense>
     </div>
   );
 };

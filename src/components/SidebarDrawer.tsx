@@ -1,5 +1,5 @@
 import React from 'react';
-import { Headphones, Plus, Radio, Tv, Users, X } from 'lucide-react';
+import { Headphones, HelpCircle, Plus, Radio, Tv, Users, X } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
 
@@ -17,6 +17,8 @@ export const SidebarDrawer: React.FC = () => {
     participants,
     setRole,
     setViewerSubTab,
+    setHelpWidgetOpen,
+    setHelpButtonHidden,
     episodes,
   } = useStudio();
 
@@ -58,9 +60,23 @@ export const SidebarDrawer: React.FC = () => {
         <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
           {/* Quick Explore */}
           <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Studio Directory
+            <div className="px-2 pb-1 text-[11px] font-semibold text-slate-500">
+              Studio directory
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setHelpButtonHidden(false);
+                setHelpWidgetOpen(true);
+                setDrawerOpen(false);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs text-slate-200 hover:bg-white/[0.05]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <HelpCircle className="h-3.5 w-3.5 text-emerald-400" />
+                Help &amp; Quick Guide
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -95,8 +111,8 @@ export const SidebarDrawer: React.FC = () => {
 
           {/* Topic Filter */}
           <div>
-            <div className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Filter by Topic
+            <div className="px-2 pb-2 text-[11px] font-semibold text-slate-500">
+              Filter by topic
             </div>
             <div className="flex flex-wrap gap-1.5 px-1">
               {TOPIC_OPTIONS.map(topic => (
@@ -119,8 +135,8 @@ export const SidebarDrawer: React.FC = () => {
           {/* Dynamic Channels List */}
           <div>
             <div className="flex items-center justify-between px-2 pb-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Active Channels ({filteredChannels.length})
+              <span className="text-[11px] font-semibold text-slate-500">
+                Active channels ({filteredChannels.length})
               </span>
               <button
                 type="button"
@@ -181,9 +197,9 @@ export const SidebarDrawer: React.FC = () => {
           {/* Clickable Participants in Current Room */}
           <div>
             <div className="flex items-center justify-between px-2 pb-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
                 <Users className="h-3 w-3" />
-                In Current Room ({participants.length})
+                In current room ({participants.length})
               </span>
             </div>
             {participants.length === 0 ? (
@@ -199,7 +215,7 @@ export const SidebarDrawer: React.FC = () => {
                       profileId={person.profileId}
                       name={person.username}
                       avatarColor={person.avatarColor}
-                      subtitle={`${person.isHost ? 'Host' : person.role} · ${person.tagline}`}
+                      subtitle={`${person.isHost ? 'Host' : person.isBot ? 'Companion' : person.role} · ${person.tagline}`}
                       size="md"
                       nameClassName="text-xs font-medium text-slate-200"
                       fallback={{
@@ -208,6 +224,11 @@ export const SidebarDrawer: React.FC = () => {
                         isRegistered: person.isRegistered,
                       }}
                     />
+                    {person.isBot && (
+                      <span className="rounded border border-white/10 bg-[#0B0F17] px-1 py-px text-[9px] font-medium text-slate-400 shrink-0 ml-1.5">
+                        Bot
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

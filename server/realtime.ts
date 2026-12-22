@@ -6,12 +6,14 @@ import {
   serializePublicProfile,
   usersById,
 } from './store';
+import { getBotParticipantsForChannel } from './botOrchestrator';
 
 export const serverStartedAt = Date.now();
 export const viewershipHistory: TelemetrySample[] = [];
 let messageTimestamps: number[] = [];
 
-export function recordChatMessageTimestamp() {
+export function recordChatMessageTimestamp(isBot = false) {
+  if (isBot) return;
   messageTimestamps.push(Date.now());
 }
 
@@ -58,6 +60,8 @@ export function getChannelParticipants(io: Server, channelId: string) {
     avatarColor: string;
     tagline: string;
     isRegistered: boolean;
+    isBot?: boolean;
+    botRole?: 'npc_admin' | 'npc_user' | 'npc_mod' | 'npc_ux';
   }[] = [];
   const ch = channels.get(channelId);
   if (!ch) return participants;
@@ -73,8 +77,13 @@ export function getChannelParticipants(io: Server, channelId: string) {
         avatarColor: prof.avatarColor,
         tagline: prof.tagline,
         isRegistered: prof.isRegistered,
+        isBot: false,
       });
     }
+  }
+  // Append enabled room bots (marked isBot: true; never counted in realTimeViewers or viewerIds)
+  for (const bot of getBotParticipantsForChannel(channelId)) {
+    participants.push(bot);
   }
   return participants;
 }
@@ -115,7 +124,9 @@ export function getConnectedUsersSnapshot(io: Server) {
 }
 
 export function getPrimaryStreamState() {
-  const liveChannel = Array.from(channels.values()).find(ch => ch.isLive);
+  const all = Array.from(channels.values());
+  const liveChannel =
+    all.find(ch => ch.isLive && Boolean(ch.broadcasterId)) || all.find(ch => ch.isLive);
   if (!liveChannel) {
     return { isLive: false, broadcasterId: null, startTime: null, channelId: null };
   }
@@ -146,8 +157,9 @@ export function emitChannelPresence(io: Server, channelId: string) {
 export function recordTelemetrySample(io: Server): TelemetrySample {
   cleanMessageTimestamps();
   const liveChannels = Array.from(channels.values()).filter(ch => ch.isLive);
+  const activeBroadcasterSockets = liveChannels.filter(ch => Boolean(ch.broadcasterId)).length;
   const connectedTotal = io.sockets.sockets.size;
-  const realTimeViewers = Math.max(0, connectedTotal - liveChannels.length);
+  const realTimeViewers = Math.max(0, connectedTotal - activeBroadcasterSockets);
   const sample: TelemetrySample = {
     timestamp: new Date().toISOString(),
     viewers: realTimeViewers,
@@ -164,8 +176,9 @@ export function recordTelemetrySample(io: Server): TelemetrySample {
 export function buildPlatformAnalyticsPayload(io: Server) {
   cleanMessageTimestamps();
   const liveChannels = Array.from(channels.values()).filter(ch => ch.isLive);
+  const activeBroadcasterSockets = liveChannels.filter(ch => Boolean(ch.broadcasterId)).length;
   const connectedUsers = getConnectedUsersSnapshot(io);
-  const realTimeViewers = Math.max(0, connectedUsers.length - liveChannels.length);
+  const realTimeViewers = Math.max(0, connectedUsers.length - activeBroadcasterSockets);
   const memUsageMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
   const platformHealth =
     memUsageMb > 1024

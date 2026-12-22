@@ -12,33 +12,38 @@ import {
 } from 'firebase/auth';
 import type {
   AppViewMode,
+  AudioCueEvent,
   AuthUser,
+  BotDashboardSnapshot,
   BroadcastChannelState,
   BroadcastSession,
   ChatMessage,
   ConnectedUserSnapshot,
-  LinkedGoogleChatSpace,
+  InviteArrival,
+  InviteRecord,
   LoginEventRecord,
   MediaDeviceOption,
   PlatformStats,
+  PodcastChannelEpisode,
+  PodcastChannelItem,
   PodcastEpisode,
   PodcastPlaylist,
   PodcastSummary,
+  Poll,
   ProfileLinks,
   PublicUserProfile,
+  QAModerationAction,
+  QAQuestion,
   RoomParticipant,
   StreamDiagnostics,
   StreamSourceMode,
   ToastItem,
+  UserModerationState,
+  UXFrictionEvent,
+  UXTipCard,
   ViewerSubTab,
 } from '../types/studio';
-import { auth, createGoogleChatProvider, googleProvider } from '../firebase';
-import {
-  clearCachedGoogleChatToken,
-  initGoogleChatAuthListener,
-  setCachedGoogleChatToken,
-  setGoogleChatSigningIn,
-} from '../services/googleChat';
+import { auth, googleProvider } from '../firebase';
 import {
   fetchPublicProfileFromFirestore,
   saveCreatorProfileToFirestore,
@@ -51,6 +56,8 @@ import {
   tuneVideoSenderQuality,
 } from '../utils/mediaCapture';
 import { RealPodcastAudioPlayer } from '../utils/podcastPlayer';
+import { getAudioCuePreset, playAudioCue } from '../utils/audioCueEngine';
+import { formatUserError, readJsonSafe } from '../utils/format';
 
 interface FloatingReaction {
   id: string;
@@ -90,6 +97,11 @@ interface StudioContextValue {
 
   socketId: string | null;
   connected: boolean;
+  hasConnectedOnce: boolean;
+  isBrowserOnline: boolean;
+  connectionError: string | null;
+  reconnectSocket: () => void;
+  actorHeaders: () => Record<string, string>;
   channels: BroadcastChannelState[];
   activeChannelId: string;
   activeChannel: BroadcastChannelState | null;
@@ -158,21 +170,37 @@ interface StudioContextValue {
   updateProfile: (payload: ProfileUpdatePayload) => Promise<boolean>;
   logoutAccount: () => Promise<void>;
 
-  googleChatAuthChecking: boolean;
-  googleChatToken: string | null;
-  googleChatUserEmail: string | null;
-  googleChatConnecting: boolean;
-  googleChatAuthNotice: string | null;
-  connectGoogleChat: (includeAdminScopes?: boolean) => Promise<boolean>;
-  disconnectGoogleChat: () => void;
-  invalidateGoogleChatToken: (reason?: string) => void;
-  linkChannelGoogleChatSpace: (channelId: string, space: LinkedGoogleChatSpace | null) => void;
-
   profileModalOpen: boolean;
   profileModalLoading: boolean;
   inspectedProfile: PublicUserProfile | null;
   openUserProfile: (profileId: string, fallback?: Partial<PublicUserProfile>) => Promise<void>;
   closeUserProfile: () => void;
+
+  inviteModalOpen: boolean;
+  inviteModalChannelId: string | null;
+  openInviteModal: (channelId?: string | null) => void;
+  closeInviteModal: () => void;
+  inviteArrival: InviteArrival | null;
+  dismissInviteArrival: () => void;
+
+  podcastChannels: PodcastChannelItem[];
+  podcastChannelsLoading: boolean;
+  podcastChannelsError: string | null;
+  refreshPodcastChannels: (force?: boolean) => Promise<void>;
+  addPodcastChannelSub: (feedUrl: string, topic: PodcastChannelItem['topic']) => Promise<boolean>;
+  removePodcastChannelSub: (id: string) => Promise<boolean>;
+  saveChannelEpisodeToCatalog: (channel: PodcastChannelItem, ep: PodcastChannelEpisode) => Promise<boolean>;
+  activePlayingAudioUrl: string | null;
+  externalPlayingMeta: { title: string; showName: string; coverUrl?: string } | null;
+  playExternalAudio: (item: {
+    id: string;
+    title: string;
+    showName: string;
+    audioUrl: string;
+    coverUrl?: string;
+    durationSeconds?: number;
+  }) => Promise<void>;
+
 
   joinChannel: (channelId: string) => void;
   subscribeChannelMedia: (channelId: string) => void;
@@ -192,6 +220,14 @@ interface StudioContextValue {
   createPoll: (question: string, options: string[]) => void;
   submitVote: (optionIndex: number) => void;
   closePoll: () => void;
+  myPollVote: number | null;
+  lastClosedPoll: Poll | null;
+  dismissClosedPoll: () => void;
+  qaQuestions: QAQuestion[];
+  myUpvotedQuestionIds: string[];
+  submitQAQuestion: (text: string, anonymous?: boolean) => boolean;
+  toggleQAUpvote: (questionId: string) => void;
+  moderateQAQuestion: (questionId: string, action: QAModerationAction) => void;
 
   joinAsGuest: (mode: 'video' | 'audio') => Promise<void>;
   leaveGuestMode: () => void;
@@ -202,6 +238,23 @@ interface StudioContextValue {
   sessions: BroadcastSession[];
   refreshAdminData: () => Promise<void>;
   performAdminAction: (action: 'kick' | 'promote', targetId: string) => void;
+  moderationState: UserModerationState | null;
+  activeUxTip: UXTipCard | null;
+  dismissUxTip: () => void;
+  helpWidgetOpen: boolean;
+  setHelpWidgetOpen: (open: boolean) => void;
+  helpButtonHidden: boolean;
+  setHelpButtonHidden: (hidden: boolean) => void;
+  reportUxFriction: (payload: {
+    screen: string;
+    intent: string;
+    dropOffStep: string;
+    resolution?: string;
+    triggerType: UXFrictionEvent['triggerType'];
+  }) => void;
+  botDashboard: BotDashboardSnapshot | null;
+  setBotDashboard: (snapshot: BotDashboardSnapshot) => void;
+  refreshBotDashboard: () => Promise<void>;
 
   episodes: (PodcastEpisode & { likedByMe?: boolean })[];
   playlists: PodcastPlaylist[];
@@ -232,6 +285,22 @@ interface StudioContextValue {
   importPodcastRssFeed: (feedUrl: string, topic: PodcastEpisode['topic']) => Promise<boolean>;
   uploadStudioMedia: (blob: Blob, mimeType?: string) => Promise<string | null>;
   cuePodcastToChannel: (episodeId: string) => void;
+  cueAudioToChannel: (
+    episode: {
+      id: string;
+      title: string;
+      showName: string;
+      host: string;
+      audioUrl: string;
+      coverUrl?: string;
+      durationSeconds?: number;
+      topic?: string;
+    },
+    channelId?: string
+  ) => void;
+  clearCuedAudioFromChannel: (channelId?: string) => void;
+  lastFiredStinger: AudioCueEvent | null;
+  triggerAudioCueOnChannel: (cueId: string, channelId?: string) => boolean;
   addPodcastModalOpen: boolean;
   setAddPodcastModalOpen: (open: boolean) => void;
 
@@ -257,6 +326,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [socketId, setSocketId] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
+  const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [channels, setChannels] = useState<BroadcastChannelState[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string>('main-stage');
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
@@ -264,6 +338,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [typingUser, setTypingUser] = useState<string | null>(null);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
+  const [myPollVote, setMyPollVote] = useState<number | null>(null);
+  const [lastClosedPoll, setLastClosedPoll] = useState<Poll | null>(null);
+  const [qaQuestions, setQaQuestions] = useState<QAQuestion[]>([]);
+  const [myUpvotedQuestionIds, setMyUpvotedQuestionIds] = useState<string[]>([]);
 
   const [preferredMediaChannel, setPreferredMediaChannel] = useState<'video' | 'audio'>('video');
 
@@ -314,21 +392,53 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const firebaseUserRef = useRef<FirebaseUser | null>(null);
   const interactiveLoginInFlightRef = useRef<boolean>(false);
 
-  // Google Chat OAuth (access token kept strictly in memory)
-  const [googleChatAuthChecking, setGoogleChatAuthChecking] = useState(true);
-  const [googleChatToken, setGoogleChatToken] = useState<string | null>(null);
-  const [googleChatUserEmail, setGoogleChatUserEmail] = useState<string | null>(null);
-  const [googleChatConnecting, setGoogleChatConnecting] = useState(false);
-  const [googleChatAuthNotice, setGoogleChatAuthNotice] = useState<string | null>(null);
-
   // Public Profile Modal
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileModalLoading, setProfileModalLoading] = useState(false);
   const [inspectedProfile, setInspectedProfile] = useState<PublicUserProfile | null>(null);
 
-  // Admin
+  // Invite & Promo Modal + Arrival Banner
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [inviteModalChannelId, setInviteModalChannelId] = useState<string | null>(null);
+  const [inviteArrival, setInviteArrival] = useState<InviteArrival | null>(null);
+
+  // Real RSS Podcast Channels & unified inline audio tracking
+  const [podcastChannels, setPodcastChannels] = useState<PodcastChannelItem[]>([]);
+  const [podcastChannelsLoading, setPodcastChannelsLoading] = useState(false);
+  const [podcastChannelsError, setPodcastChannelsError] = useState<string | null>(null);
+  const [activePlayingAudioUrl, setActivePlayingAudioUrl] = useState<string | null>(null);
+  const [externalPlayingMeta, setExternalPlayingMeta] = useState<{
+    title: string;
+    showName: string;
+    coverUrl?: string;
+  } | null>(null);
+  const [lastFiredStinger, setLastFiredStinger] = useState<AudioCueEvent | null>(null);
+
+  // Admin & Bot Orchestrator
   const [platformStats, setPlatformStats] = useState<PlatformStats | null>(null);
   const [sessions, setSessions] = useState<BroadcastSession[]>([]);
+  const [moderationState, setModerationState] = useState<UserModerationState | null>(null);
+  const [activeUxTip, setActiveUxTip] = useState<UXTipCard | null>(null);
+  const [helpWidgetOpen, setHelpWidgetOpen] = useState(false);
+  const [helpButtonHidden, setHelpButtonHiddenState] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('sbh_help_hidden') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const setHelpButtonHidden = useCallback((hidden: boolean) => {
+    setHelpButtonHiddenState(hidden);
+    try {
+      if (typeof window !== 'undefined') {
+        if (hidden) window.localStorage.setItem('sbh_help_hidden', '1');
+        else window.localStorage.removeItem('sbh_help_hidden');
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
+  const [botDashboard, setBotDashboard] = useState<BotDashboardSnapshot | null>(null);
 
   // Podcasts
   const [episodes, setEpisodes] = useState<(PodcastEpisode & { likedByMe?: boolean })[]>([]);
@@ -386,7 +496,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const pendingIceCandidatesRef = useRef<Map<RTCPeerConnection, RTCIceCandidateInit[]>>(new Map());
   const bytesTrackerRef = useRef<{ bytes: number; timestamp: number } | null>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const stingerTimerRef = useRef<number | null>(null);
   const podcastPlayerRef = useRef<RealPodcastAudioPlayer | null>(null);
+  const stageMutedRef = useRef<boolean>(stageMuted);
+  const viewerAudioLevelRef = useRef<number>(viewerAudioLevel);
+  const initialDeepLinkAppliedRef = useRef<boolean>(false);
+  const initialInviteCapturedRef = useRef<boolean>(false);
+  const trackedInviteJoinCodeRef = useRef<string | null>(null);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannelId;
@@ -409,6 +525,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => {
     captureKindRef.current = captureKindLabel;
   }, [captureKindLabel]);
+  useEffect(() => {
+    stageMutedRef.current = stageMuted;
+  }, [stageMuted]);
+  useEffect(() => {
+    viewerAudioLevelRef.current = viewerAudioLevel;
+  }, [viewerAudioLevel]);
   useEffect(() => {
     return () => {
       if (lastRecordingUrlRef.current?.startsWith('blob:')) {
@@ -444,18 +566,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const refreshMediaDevices = useCallback(async () => {
-    const { videoDevices: vids, audioDevices: auds } = await enumerateStudioDevices();
-    setVideoDevices(vids);
-    setAudioDevices(auds);
-    setSelectedVideoDeviceId(prev => prev || vids[0]?.deviceId || '');
-    setSelectedAudioDeviceId(prev => prev || auds[0]?.deviceId || '');
+    try {
+      const { videoDevices: vids, audioDevices: auds } = await enumerateStudioDevices();
+      setVideoDevices(vids);
+      setAudioDevices(auds);
+      setSelectedVideoDeviceId(prev => prev || vids[0]?.deviceId || '');
+      setSelectedAudioDeviceId(prev => prev || auds[0]?.deviceId || '');
+    } catch {
+      // Ignore browser device enumeration restrictions
+    }
   }, []);
 
   const refreshIceConfig = useCallback(async (tokenOverride?: string | null) => {
     try {
       const rtcRes = await fetch('/api/rtc-config', { credentials: 'include' });
       if (rtcRes.ok) {
-        const rtcData = await rtcRes.json();
+        const rtcData = await readJsonSafe<{
+          iceServers?: RTCIceServer[];
+          iceTransportPolicy?: RTCIceTransportPolicy;
+        }>(rtcRes);
         if (rtcData?.iceServers && Array.isArray(rtcData.iceServers)) {
           rtcConfigRef.current = {
             iceServers: rtcData.iceServers,
@@ -469,7 +598,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (token) headers.Authorization = `Bearer ${token}`;
         const iceRes = await fetch('/api/ice', { credentials: 'include', headers });
         if (iceRes.ok) {
-          const creds = await iceRes.json();
+          const creds = await readJsonSafe<{
+            iceServers?: RTCIceServer[];
+            iceTransportPolicy?: RTCIceTransportPolicy;
+            username?: string;
+            credential?: string;
+            urls?: string[];
+          }>(iceRes);
           if (creds?.iceServers && Array.isArray(creds.iceServers)) {
             rtcConfigRef.current = {
               iceServers: creds.iceServers,
@@ -530,9 +665,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const unsubscribeAuth = onIdTokenChanged(auth, async fbUser => {
       firebaseUserRef.current = fbUser;
       if (!fbUser) {
-        clearCachedGoogleChatToken();
-        setGoogleChatToken(null);
-        setGoogleChatUserEmail(null);
         setAuthToken(null);
         setAuthUser(null);
         setLoginHistory([]);
@@ -560,39 +692,35 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       } catch (err) {
         console.error('Firebase auth state sync failed:', err);
+        const raw = err instanceof Error ? err.message.toLowerCase() : '';
+        if (raw.includes('permission') || raw.includes('quota')) {
+          notify(formatUserError(err, 'Unable to sync your account right now.'), 'error');
+        }
       } finally {
         setAuthReady(true);
       }
     });
 
-    const unsubscribeGoogleChat = initGoogleChatAuthListener((fbUser, token) => {
-      if (fbUser && token) {
-        setGoogleChatToken(token);
-        setGoogleChatUserEmail(fbUser.email || fbUser.displayName || null);
-      } else {
-        setGoogleChatToken(null);
-        setGoogleChatUserEmail(null);
-      }
-      setGoogleChatAuthChecking(false);
-    });
-
     refreshMediaDevices();
     return () => {
       unsubscribeAuth();
-      unsubscribeGoogleChat();
       window.clearInterval(iceRefreshTimer);
     };
-  }, [refreshMediaDevices, refreshIceConfig, syncBackendSession]);
+  }, [refreshMediaDevices, refreshIceConfig, syncBackendSession, notify]);
 
-  // Real HTML5 Audio Podcast Player lifecycle
+  // Real HTML5 Audio Podcast Player lifecycle (shared by catalog + live RSS channels)
   const getAudioPlayer = useCallback(() => {
     if (!podcastPlayerRef.current) {
       podcastPlayerRef.current = new RealPodcastAudioPlayer({
         onTimeUpdate: sec => setPodcastPositionSec(sec),
         onDurationLoaded: sec => setPodcastDurationOverrideSec(sec),
-        onEnded: () => setIsPodcastPlaying(false),
+        onEnded: () => {
+          setIsPodcastPlaying(false);
+          setActivePlayingAudioUrl(null);
+        },
         onPlaybackError: msg => {
           setIsPodcastPlaying(false);
+          setActivePlayingAudioUrl(null);
           notify(msg, 'error');
         },
       });
@@ -607,8 +735,304 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => {
     return () => {
       podcastPlayerRef.current?.stop();
+      if (stingerTimerRef.current) {
+        window.clearTimeout(stingerTimerRef.current);
+      }
     };
   }, []);
+
+  const refreshPodcastChannels = useCallback(async (force = false) => {
+    setPodcastChannelsLoading(true);
+    setPodcastChannelsError(null);
+    try {
+      const res = await fetch(`/api/podcast-channels${force ? '?refresh=1' : ''}`, {
+        credentials: 'include',
+      });
+      const data = await readJsonSafe<{ channels?: PodcastChannelItem[]; error?: string }>(res);
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to load podcast channels.');
+      }
+      setPodcastChannels(Array.isArray(data.channels) ? data.channels : []);
+    } catch (err) {
+      setPodcastChannelsError(formatUserError(err, 'Unable to reach podcast RSS feeds right now.'));
+    } finally {
+      setPodcastChannelsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshPodcastChannels(false);
+  }, [refreshPodcastChannels]);
+
+  const addPodcastChannelSub = useCallback(
+    async (feedUrl: string, topic: PodcastChannelItem['topic']): Promise<boolean> => {
+      const clean = feedUrl.trim();
+      if (!clean) {
+        notify('Enter a valid podcast RSS feed URL.', 'error');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/podcast-channels', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+          body: JSON.stringify({ feedUrl: clean, topic }),
+        });
+        const data = await readJsonSafe<{ channel?: PodcastChannelItem; error?: string }>(res);
+        if (!res.ok) {
+          if (res.status === 401) {
+            setAuthModalTab('login');
+            setAuthReason('Sign in to add custom podcast RSS channels.');
+            setAuthModalOpen(true);
+          }
+          notify(data.error || 'Unable to add podcast channel.', 'error');
+          return false;
+        }
+        if (data.channel) {
+          const added = data.channel;
+          setPodcastChannels(prev => {
+            const exists = prev.some(ch => ch.id === added.id);
+            return exists ? prev.map(ch => (ch.id === added.id ? added : ch)) : [...prev, added];
+          });
+          notify(`Subscribed to ${added.title}.`, 'success');
+        }
+        return true;
+      } catch (err) {
+        notify(formatUserError(err, 'Failed to add podcast channel.'), 'error');
+        return false;
+      }
+    },
+    [actorHeaders, notify]
+  );
+
+  const removePodcastChannelSub = useCallback(
+    async (id: string): Promise<boolean> => {
+      try {
+        const res = await fetch(`/api/podcast-channels/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: actorHeaders(),
+        });
+        const data = await readJsonSafe<{ error?: string }>(res);
+        if (!res.ok) {
+          if (res.status === 401) {
+            setAuthModalTab('login');
+            setAuthReason('Sign in to manage podcast channels.');
+            setAuthModalOpen(true);
+          }
+          notify(data.error || 'Unable to remove podcast channel.', 'error');
+          return false;
+        }
+        setPodcastChannels(prev => prev.filter(ch => ch.id !== id));
+        notify('Podcast channel removed.', 'info');
+        return true;
+      } catch (err) {
+        notify(formatUserError(err, 'Failed to remove podcast channel.'), 'error');
+        return false;
+      }
+    },
+    [actorHeaders, notify]
+  );
+
+  const saveChannelEpisodeToCatalog = useCallback(
+    async (channel: PodcastChannelItem, ep: PodcastChannelEpisode): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/podcast-channels/save-episode', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+          body: JSON.stringify({
+            title: ep.title,
+            showName: channel.title,
+            host: channel.author || channel.title,
+            audioUrl: ep.audioUrl,
+            coverUrl: ep.coverUrl || channel.artworkUrl,
+            feedUrl: channel.feedUrl,
+            publishedAt: ep.publishedAt,
+            summary: ep.summary,
+            durationSeconds: ep.durationSeconds,
+            topic: channel.topic,
+          }),
+        });
+        const data = await readJsonSafe<{ episode?: PodcastEpisode; alreadySaved?: boolean; error?: string }>(
+          res
+        );
+        if (!res.ok) {
+          if (res.status === 401) {
+            setAuthModalTab('login');
+            setAuthReason('Sign in to save podcast episodes to the catalog.');
+            setAuthModalOpen(true);
+          }
+          notify(data.error || 'Could not save episode to catalog.', 'error');
+          return false;
+        }
+        notify(
+          data.alreadySaved ? 'Episode is already in the catalog.' : `Saved "${ep.title}" to catalog.`,
+          data.alreadySaved ? 'info' : 'success'
+        );
+        return true;
+      } catch (err) {
+        notify(formatUserError(err, 'Failed to save episode.'), 'error');
+        return false;
+      }
+    },
+    [actorHeaders, notify]
+  );
+
+  const playExternalAudio = useCallback(
+    async (item: {
+      id: string;
+      title: string;
+      showName: string;
+      audioUrl: string;
+      coverUrl?: string;
+      durationSeconds?: number;
+    }) => {
+      const player = getAudioPlayer();
+      if (isPodcastPlaying && activePlayingAudioUrl === item.audioUrl) {
+        player.pause();
+        setIsPodcastPlaying(false);
+        return;
+      }
+      setExternalPlayingMeta({
+        title: item.title,
+        showName: item.showName,
+        coverUrl: item.coverUrl,
+      });
+      setActivePlayingAudioUrl(item.audioUrl);
+      setPodcastPositionSec(0);
+      setPodcastDurationOverrideSec(item.durationSeconds || null);
+      const started = await player.play(item.audioUrl, podcastVolume, 0);
+      setIsPodcastPlaying(started);
+      if (!started) {
+        setActivePlayingAudioUrl(null);
+      }
+    },
+    [getAudioPlayer, isPodcastPlaying, activePlayingAudioUrl, podcastVolume]
+  );
+
+  // Browser online/offline & unhandled promise rejection recovery
+  useEffect(() => {
+    const onOnline = () => {
+      setIsBrowserOnline(true);
+      if (socketRef.current && !socketRef.current.connected) {
+        socketRef.current.connect();
+      }
+    };
+    const onOffline = () => {
+      setIsBrowserOnline(false);
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const name =
+        typeof reason === 'object' && reason ? String((reason as { name?: unknown }).name || '') : '';
+      const msg = reason instanceof Error ? reason.message : String(reason || '');
+      const lower = msg.toLowerCase();
+      if (
+        name === 'AbortError' ||
+        lower.includes('websocket') ||
+        lower.includes('hmr') ||
+        lower.includes('vite') ||
+        lower.includes('popup-closed-by-user') ||
+        lower.includes('cancelled-popup-request')
+      ) {
+        return;
+      }
+      console.error('Unhandled promise rejection:', reason);
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
+  }, []);
+
+  // Capture invite query parameters once on arrival and track click
+  useEffect(() => {
+    if (initialInviteCapturedRef.current || typeof window === 'undefined') return;
+    initialInviteCapturedRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const rawRef = (params.get('ref') || '').trim().toLowerCase();
+    const rawFrom = (params.get('from') || '').trim().slice(0, 40);
+    const targetChannel = (params.get('channel') || 'main-stage').trim().slice(0, 64) || 'main-stage';
+
+    if (!rawRef && !rawFrom) return;
+
+    const validRef = /^[a-z0-9_-]{3,32}$/.test(rawRef) ? rawRef : '';
+    if (validRef) {
+      setInviteArrival({
+        code: validRef,
+        channelId: targetChannel,
+        inviterName: rawFrom || null,
+        tagline: null,
+      });
+      fetch('/api/invites/track', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+        body: JSON.stringify({ code: validRef, channelId: targetChannel, event: 'click' }),
+      })
+        .then(async res => {
+          if (!res.ok) return;
+          const data = await readJsonSafe<{ invite?: InviteRecord }>(res);
+          const inv = data?.invite;
+          if (inv) {
+            setInviteArrival({
+              code: inv.code,
+              channelId: inv.channelId || targetChannel,
+              inviterName: inv.inviterName || rawFrom || null,
+              tagline: inv.customTagline || null,
+            });
+          }
+        })
+        .catch(() => {});
+    } else if (rawFrom) {
+      setInviteArrival({
+        code: '',
+        channelId: targetChannel,
+        inviterName: rawFrom,
+        tagline: null,
+      });
+    }
+
+    params.delete('ref');
+    params.delete('from');
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    try {
+      window.history.replaceState({}, '', nextUrl);
+    } catch {
+      // Ignore history API restrictions in sandboxed iframes
+    }
+  }, [actorHeaders]);
+
+  // Track invite join conversion once when an invited visitor is signed in
+  useEffect(() => {
+    const code = inviteArrival?.code;
+    if (!authUser?.id || !code || trackedInviteJoinCodeRef.current === code) return;
+    trackedInviteJoinCodeRef.current = code;
+    fetch('/api/invites/track', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...actorHeaders() },
+      body: JSON.stringify({ code, channelId: inviteArrival.channelId, event: 'join' }),
+    }).catch(() => {});
+  }, [authUser?.id, inviteArrival, actorHeaders]);
+
+  const reconnectSocket = useCallback(() => {
+    const s = socketRef.current;
+    if (!s) return;
+    setConnectionError(null);
+    if (s.connected) {
+      notify('Live connection is already active.', 'info');
+      return;
+    }
+    s.connect();
+    notify('Reconnecting to live studio server...', 'info');
+  }, [notify]);
 
   const fetchPodcasts = useCallback(async () => {
     try {
@@ -623,7 +1047,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         headers: actorHeaders(),
       });
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await readJsonSafe<{
+        episodes?: (PodcastEpisode & { likedByMe?: boolean })[];
+        playlists?: PodcastPlaylist[];
+        summary?: PodcastSummary;
+      }>(res);
+      if (!data) return;
       setEpisodes(Array.isArray(data.episodes) ? data.episodes : []);
       if (Array.isArray(data.playlists)) setPlaylists(data.playlists);
       if (data.summary) setPodcastSummary(data.summary);
@@ -758,7 +1187,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       try {
         const res = await fetch('/api/runtime-config', { credentials: 'include' });
         if (res.ok) {
-          const cfg = await res.json();
+          const cfg = await readJsonSafe<{ socketUrl?: string }>(res);
           if (cfg?.socketUrl && typeof cfg.socketUrl === 'string') {
             targetUrl = cfg.socketUrl;
           }
@@ -776,18 +1205,35 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       s.on('connect', () => {
         setConnected(true);
+        setHasConnectedOnce(true);
+        setConnectionError(null);
         setSocketId(s.id || null);
         if (authTokenRef.current) {
           s.emit('auth:authenticate', { token: authTokenRef.current });
         }
-        const deepLinkedChannel = new URLSearchParams(window.location.search).get('channel');
-        if (deepLinkedChannel && deepLinkedChannel !== 'main-stage') {
-          s.emit('channel:join', { channelId: deepLinkedChannel });
+        if (!initialDeepLinkAppliedRef.current) {
+          initialDeepLinkAppliedRef.current = true;
+          const deepLinkedChannel = new URLSearchParams(window.location.search).get('channel');
+          if (deepLinkedChannel && deepLinkedChannel !== 'main-stage') {
+            s.emit('channel:join', { channelId: deepLinkedChannel });
+          }
+        } else if (activeChannelIdRef.current && activeChannelIdRef.current !== 'main-stage') {
+          s.emit('channel:join', { channelId: activeChannelIdRef.current });
         }
       });
 
       s.on('disconnect', () => {
         setConnected(false);
+      });
+
+      s.on('connect_error', (err: Error) => {
+        setConnected(false);
+        const msg = err?.message ? formatUserError(err, 'Unable to reach the live studio server.') : 'Unable to reach the live studio server.';
+        setConnectionError(msg);
+      });
+
+      s.on('channel:not-found', ({ message }: { channelId?: string; message?: string }) => {
+        notify(message || 'That channel is no longer available. Returned to Main Channel.', 'info');
       });
 
       s.on('serverError', ({ message }: { message: string }) => {
@@ -859,10 +1305,22 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           channel: BroadcastChannelState;
           chatHistory: ChatMessage[];
           participants: RoomParticipant[];
+          qaQuestions?: QAQuestion[];
+          myPollVote?: number | null;
+          myUpvotedQuestionIds?: string[];
         }) => {
+          const switchedChannel = payload.channel.id !== activeChannelIdRef.current;
           setActiveChannelId(payload.channel.id);
           setMessages(Array.isArray(payload.chatHistory) ? payload.chatHistory : []);
           setParticipants(Array.isArray(payload.participants) ? payload.participants : []);
+          setQaQuestions(Array.isArray(payload.qaQuestions) ? payload.qaQuestions : []);
+          setMyPollVote(typeof payload.myPollVote === 'number' ? payload.myPollVote : null);
+          setMyUpvotedQuestionIds(
+            Array.isArray(payload.myUpvotedQuestionIds) ? payload.myUpvotedQuestionIds : []
+          );
+          if (switchedChannel || payload.channel.activePoll) {
+            setLastClosedPoll(null);
+          }
           if (!payload.channel.isLive) {
             setRemoteStageStream(null);
           } else {
@@ -921,22 +1379,122 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setChannels(prev => prev.map(ch => (ch.id === channelId ? { ...ch, pinnedMessage } : ch)));
       });
 
-      s.on('newPoll', (poll: BroadcastChannelState['activePoll']) => {
-        setChannels(prev =>
-          prev.map(ch => (ch.id === activeChannelIdRef.current ? { ...ch, activePoll: poll } : ch))
-        );
+      s.on('channel:stinger-fired', (evt: AudioCueEvent) => {
+        if (!evt?.cueId) return;
+        if (evt.channelId && evt.channelId !== activeChannelIdRef.current) return;
+        setLastFiredStinger(evt);
+        if (stingerTimerRef.current) window.clearTimeout(stingerTimerRef.current);
+        stingerTimerRef.current = window.setTimeout(() => {
+          setLastFiredStinger(null);
+        }, Math.max(2600, Math.ceil((evt.durationSec || 2) * 1000) + 900));
+        if (!stageMutedRef.current) {
+          playAudioCue(evt.cueId, Math.max(25, viewerAudioLevelRef.current));
+        }
       });
 
-      s.on('updateVotes', (poll: BroadcastChannelState['activePoll']) => {
-        setChannels(prev =>
-          prev.map(ch => (ch.id === activeChannelIdRef.current ? { ...ch, activePoll: poll } : ch))
-        );
-      });
+      s.on(
+        'engagement:sync',
+        (payload: {
+          channelId: string;
+          qaQuestions?: QAQuestion[];
+          myPollVote?: number | null;
+          myUpvotedQuestionIds?: string[];
+        }) => {
+          if (payload.channelId !== activeChannelIdRef.current) return;
+          if (Array.isArray(payload.qaQuestions)) setQaQuestions(payload.qaQuestions);
+          setMyPollVote(typeof payload.myPollVote === 'number' ? payload.myPollVote : null);
+          if (Array.isArray(payload.myUpvotedQuestionIds)) {
+            setMyUpvotedQuestionIds(payload.myUpvotedQuestionIds);
+          }
+        }
+      );
 
-      s.on('pollClosed', ({ channelId }: { channelId?: string }) => {
+      s.on(
+        'newPoll',
+        (payload: { channelId?: string; poll?: BroadcastChannelState['activePoll'] } | BroadcastChannelState['activePoll']) => {
+          const isWrapped = Boolean(payload && typeof payload === 'object' && 'poll' in payload);
+          const target = isWrapped
+            ? (payload as { channelId?: string }).channelId || activeChannelIdRef.current
+            : activeChannelIdRef.current;
+          const poll = isWrapped
+            ? (payload as { poll?: BroadcastChannelState['activePoll'] }).poll ?? null
+            : (payload as BroadcastChannelState['activePoll']);
+          setChannels(prev => prev.map(ch => (ch.id === target ? { ...ch, activePoll: poll } : ch)));
+          if (target === activeChannelIdRef.current) {
+            setMyPollVote(null);
+            setLastClosedPoll(null);
+          }
+        }
+      );
+
+      s.on(
+        'updateVotes',
+        (payload: { channelId?: string; poll?: BroadcastChannelState['activePoll'] } | BroadcastChannelState['activePoll']) => {
+          const isWrapped = Boolean(payload && typeof payload === 'object' && 'poll' in payload);
+          const target = isWrapped
+            ? (payload as { channelId?: string }).channelId || activeChannelIdRef.current
+            : activeChannelIdRef.current;
+          const poll = isWrapped
+            ? (payload as { poll?: BroadcastChannelState['activePoll'] }).poll ?? null
+            : (payload as BroadcastChannelState['activePoll']);
+          setChannels(prev => prev.map(ch => (ch.id === target ? { ...ch, activePoll: poll } : ch)));
+        }
+      );
+
+      s.on(
+        'poll:voted',
+        ({ channelId, optionIndex }: { channelId?: string; optionIndex: number }) => {
+          if (!channelId || channelId === activeChannelIdRef.current) {
+            setMyPollVote(optionIndex);
+          }
+        }
+      );
+
+      s.on('pollClosed', ({ channelId, finalPoll }: { channelId?: string; finalPoll?: Poll | null }) => {
         const target = channelId || activeChannelIdRef.current;
         setChannels(prev => prev.map(ch => (ch.id === target ? { ...ch, activePoll: null } : ch)));
+        if (target === activeChannelIdRef.current) {
+          setMyPollVote(null);
+          if (finalPoll) setLastClosedPoll(finalPoll);
+        }
       });
+
+      s.on('qa:created', ({ channelId, question }: { channelId: string; question: QAQuestion }) => {
+        if (channelId !== activeChannelIdRef.current || !question?.id) return;
+        setQaQuestions(prev => {
+          if (prev.some(q => q.id === question.id)) return prev;
+          return [question, ...prev].slice(0, 100);
+        });
+      });
+
+      s.on('qa:updated', ({ channelId, question }: { channelId: string; question: QAQuestion }) => {
+        if (channelId !== activeChannelIdRef.current || !question?.id) return;
+        setQaQuestions(prev => prev.map(q => (q.id === question.id ? question : q)));
+      });
+
+      s.on('qa:deleted', ({ channelId, questionId }: { channelId: string; questionId: string }) => {
+        if (channelId !== activeChannelIdRef.current) return;
+        setQaQuestions(prev => prev.filter(q => q.id !== questionId));
+        setMyUpvotedQuestionIds(prev => prev.filter(id => id !== questionId));
+      });
+
+      s.on('qa:sync', ({ channelId, questions }: { channelId: string; questions: QAQuestion[] }) => {
+        if (channelId !== activeChannelIdRef.current || !Array.isArray(questions)) return;
+        setQaQuestions(questions);
+      });
+
+      s.on(
+        'qa:upvote-state',
+        ({ channelId, questionId, upvoted }: { channelId: string; questionId: string; upvoted: boolean }) => {
+          if (channelId !== activeChannelIdRef.current) return;
+          setMyUpvotedQuestionIds(prev => {
+            const exists = prev.includes(questionId);
+            if (upvoted && !exists) return [...prev, questionId];
+            if (!upvoted && exists) return prev.filter(id => id !== questionId);
+            return prev;
+          });
+        }
+      );
 
       s.on('newEmoji', ({ emoji, channelId, id }: { emoji: string; channelId?: string; id: string }) => {
         if (channelId && channelId !== activeChannelIdRef.current) return;
@@ -956,6 +1514,20 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (Array.isArray(stats?.connectedUsers)) {
           setConnectedUsers(stats.connectedUsers);
         }
+      });
+
+      s.on('chat:moderation-state', (state: UserModerationState) => {
+        if (state && (!state.channelId || state.channelId === activeChannelIdRef.current)) {
+          setModerationState(state);
+        }
+      });
+
+      s.on('ux:tip', (tip: UXTipCard) => {
+        if (tip?.id) setActiveUxTip(tip);
+      });
+
+      s.on('bots:updated', (snapshot: BotDashboardSnapshot) => {
+        if (snapshot?.settings) setBotDashboard(snapshot);
       });
 
       s.on('role:updated', ({ role }: { role: AppViewMode }) => {
@@ -1357,11 +1929,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       socketRef.current?.emit('set-role', { role });
       if (role === 'admin' && (authTokenRef.current || authUserRef.current)) {
         fetch('/api/analytics/platform-stats', { credentials: 'include', headers: actorHeaders() })
-          .then(r => (r.ok ? r.json() : null))
+          .then(r => (r.ok ? readJsonSafe<PlatformStats>(r) : null))
           .then(d => d && setPlatformStats(d))
           .catch(() => {});
         fetch('/api/broadcast/sessions', { credentials: 'include', headers: actorHeaders() })
-          .then(r => (r.ok ? r.json() : null))
+          .then(r => (r.ok ? readJsonSafe<BroadcastSession[]>(r) : null))
           .then(d => Array.isArray(d) && setSessions(d))
           .catch(() => {});
       }
@@ -1411,8 +1983,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           notify('Popup blocked by browser. Please allow popups for Google Sign-In.', 'error');
           return false;
         }
-        const msg = err instanceof Error ? err.message : 'Unable to complete sign-in.';
-        notify(msg.includes('Firestore') ? 'Database permission check failed during sign-in.' : msg, 'error');
+        notify(formatUserError(err, 'Unable to complete sign-in.'), 'error');
         return false;
       } finally {
         interactiveLoginInFlightRef.current = false;
@@ -1440,7 +2011,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         fetchPodcasts();
         return true;
       } catch (err: any) {
-        notify(err instanceof Error ? err.message : 'Unable to save profile right now.', 'error');
+        notify(formatUserError(err, 'Unable to save profile right now.'), 'error');
         return false;
       }
     },
@@ -1481,10 +2052,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     broadcastingChannelIdRef.current = null;
     setBroadcastingChannelId(null);
 
-    clearCachedGoogleChatToken();
-    setGoogleChatToken(null);
-    setGoogleChatUserEmail(null);
-    setGoogleChatAuthNotice(null);
     firebaseUserRef.current = null;
     setAuthToken(null);
     setAuthUser(null);
@@ -1497,104 +2064,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     fetchPodcasts();
   }, [notify, fetchPodcasts, actorHeaders, refreshIceConfig]);
 
-  const connectGoogleChat = useCallback(
-    async (includeAdminScopes = false): Promise<boolean> => {
-      setGoogleChatConnecting(true);
-      setGoogleChatAuthNotice(null);
-      setGoogleChatSigningIn(true);
-      interactiveLoginInFlightRef.current = true;
-      try {
-        const provider = createGoogleChatProvider(includeAdminScopes);
-        const result = await signInWithPopup(auth, provider);
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        const accessToken = credential?.accessToken;
-        if (!accessToken) {
-          throw new Error(
-            'Google did not return an access token for Google Chat. Please try signing in again.'
-          );
-        }
 
-        setCachedGoogleChatToken(accessToken, result.user.uid);
-        setGoogleChatToken(accessToken);
-        setGoogleChatUserEmail(result.user.email || result.user.displayName || null);
-        firebaseUserRef.current = result.user;
-
-        // Keep the studio profile & backend session synchronized with the signed-in Google account.
-        try {
-          const idToken = await result.user.getIdToken();
-          const { user, loginHistory: history } = await syncFirebaseLoginAndProfile(result.user, {
-            rememberMe: true,
-            recordLoginEvent: true,
-          });
-          setAuthToken(idToken);
-          setAuthUser(user);
-          setLoginHistory(history);
-          await syncBackendSession(idToken, user);
-          refreshIceConfig(idToken);
-          socketRef.current?.emit('auth:authenticate', { token: idToken });
-          fetchPodcasts();
-        } catch (profileErr) {
-          console.warn('Studio profile sync after Google Chat sign-in failed:', profileErr);
-        }
-
-        notify('Connected to Google Chat.', 'success');
-        return true;
-      } catch (err: any) {
-        const code = err?.code || '';
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          setGoogleChatAuthNotice('Sign-in was cancelled before finishing.');
-          return false;
-        }
-        if (code === 'auth/popup-blocked') {
-          setGoogleChatAuthNotice('Pop-up was blocked by your browser. Allow pop-ups and try again.');
-          return false;
-        }
-        const msg =
-          err instanceof Error && err.message
-            ? err.message
-            : 'Unable to connect to Google Chat. Please try again.';
-        setGoogleChatAuthNotice(msg);
-        return false;
-      } finally {
-        setGoogleChatSigningIn(false);
-        interactiveLoginInFlightRef.current = false;
-        setGoogleChatConnecting(false);
-        setGoogleChatAuthChecking(false);
-      }
-    },
-    [notify, fetchPodcasts, refreshIceConfig, syncBackendSession]
-  );
-
-  const disconnectGoogleChat = useCallback(() => {
-    clearCachedGoogleChatToken();
-    setGoogleChatToken(null);
-    setGoogleChatUserEmail(null);
-    setGoogleChatAuthNotice(null);
-    notify('Disconnected Google Chat for this session.', 'info');
-  }, [notify]);
-
-  const invalidateGoogleChatToken = useCallback((reason?: string) => {
-    clearCachedGoogleChatToken();
-    setGoogleChatToken(null);
-    if (reason) {
-      setGoogleChatAuthNotice(reason);
-    }
-  }, []);
-
-  const linkChannelGoogleChatSpace = useCallback(
-    (channelId: string, space: LinkedGoogleChatSpace | null) => {
-      if (!channelId) return;
-      socketRef.current?.emit('channel:update-settings', {
-        channelId,
-        googleChatSpace: space,
-      });
-    },
-    []
-  );
 
   const openUserProfile = useCallback(
     async (profileId: string, fallback?: Partial<PublicUserProfile>) => {
       if (!profileId || profileId === 'system') return;
+      const isBotProfile = profileId.startsWith('bot:');
       setProfileModalOpen(true);
       setProfileModalLoading(true);
       if (fallback) {
@@ -1602,7 +2077,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           id: profileId,
           displayName: fallback.displayName || 'Participant',
           role: fallback.role || 'viewer',
-          isRegistered: Boolean(fallback.isRegistered),
+          isRegistered: Boolean(fallback.isRegistered || isBotProfile),
           tagline: fallback.tagline || 'Superstar Broadcast Hub Participant',
           bio: fallback.bio || 'Active member in the room.',
           favoriteTopic: fallback.favoriteTopic || '#Podcasts',
@@ -1611,15 +2086,17 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           createdAt: fallback.createdAt || new Date().toISOString(),
           activeChannelId: fallback.activeChannelId,
           activeChannelName: fallback.activeChannelName,
+          isBot: isBotProfile || fallback.isBot,
+          botRole: fallback.botRole,
         });
       }
       try {
         const [dbProfile, apiRes] = await Promise.all([
-          fetchPublicProfileFromFirestore(profileId).catch(() => null),
+          isBotProfile ? Promise.resolve(null) : fetchPublicProfileFromFirestore(profileId).catch(() => null),
           fetch(`/api/users/${encodeURIComponent(profileId)}/profile`, {
             credentials: 'include',
           })
-            .then(r => (r.ok ? r.json() : null))
+            .then(r => (r.ok ? readJsonSafe<{ profile?: PublicUserProfile }>(r) : null))
             .catch(() => null),
         ]);
         const liveProfile = apiRes?.profile as PublicUserProfile | undefined;
@@ -1647,15 +2124,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setInspectedProfile(null);
   }, []);
 
-  const joinChannel = useCallback(
-    (channelId: string) => {
-      setActiveChannelId(channelId);
-      setStreamError(null);
-      setRemoteStageStream(multiviewStreams[channelId] || null);
-      socketRef.current?.emit('channel:join', { channelId });
-    },
-    [multiviewStreams]
-  );
+  const openInviteModal = useCallback((channelId?: string | null) => {
+    setInviteModalChannelId(channelId || activeChannelIdRef.current || 'main-stage');
+    setInviteModalOpen(true);
+  }, []);
+
+  const closeInviteModal = useCallback(() => {
+    setInviteModalOpen(false);
+  }, []);
+
+  const dismissInviteArrival = useCallback(() => {
+    setInviteArrival(null);
+  }, []);
+
+  const joinChannel = useCallback((channelId: string) => {
+    setActiveChannelId(channelId);
+    setStreamError(null);
+    setRemoteStageStream(multiviewStreamsRef.current[channelId] || null);
+    socketRef.current?.emit('channel:join', { channelId });
+  }, []);
 
   // Stable callback using channelsRef so MultiviewGrid tiles do not spam watch-stream
   const subscribeChannelMedia = useCallback(
@@ -1882,8 +2369,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           body: blob,
         });
         if (!res.ok) return null;
-        const data = await res.json();
-        return data.url || null;
+        const data = await readJsonSafe<{ url?: string }>(res);
+        return data?.url || null;
       } catch {
         return null;
       }
@@ -2174,6 +2661,50 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
+  const dismissClosedPoll = useCallback(() => {
+    setLastClosedPoll(null);
+  }, []);
+
+  const submitQAQuestion = useCallback(
+    (text: string, anonymous = false): boolean => {
+      const clean = text.replace(/\s+/g, ' ').trim();
+      if (clean.length < 5) {
+        notify('Please enter a question with at least 5 characters.', 'error');
+        return false;
+      }
+      if (!socketRef.current?.connected) {
+        notify('Connecting to live server — please try again in a moment.', 'error');
+        return false;
+      }
+      const clientId = `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      socketRef.current.emit('qa:submit', {
+        text: clean.slice(0, 280),
+        anonymous: Boolean(anonymous),
+        channelId: activeChannelIdRef.current,
+        clientId,
+      });
+      return true;
+    },
+    [notify]
+  );
+
+  const toggleQAUpvote = useCallback((questionId: string) => {
+    if (!questionId || !socketRef.current?.connected) return;
+    socketRef.current.emit('qa:upvote', {
+      questionId,
+      channelId: activeChannelIdRef.current,
+    });
+  }, []);
+
+  const moderateQAQuestion = useCallback((questionId: string, action: QAModerationAction) => {
+    if (!questionId || !socketRef.current?.connected) return;
+    socketRef.current.emit('qa:moderate', {
+      questionId,
+      action,
+      channelId: activeChannelIdRef.current,
+    });
+  }, []);
+
   const joinAsGuest = useCallback(
     async (mode: 'video' | 'audio') => {
       if (!socketRef.current?.connected) {
@@ -2252,9 +2783,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         fetch('/api/analytics/platform-stats', { credentials: 'include', headers: actorHeaders() }),
         fetch('/api/broadcast/sessions', { credentials: 'include', headers: actorHeaders() }),
       ]);
-      if (statsRes.ok) setPlatformStats(await statsRes.json());
+      if (statsRes.ok) {
+        const stats = await readJsonSafe<PlatformStats>(statsRes);
+        if (stats) setPlatformStats(stats);
+      }
       if (sessRes.ok) {
-        const s = await sessRes.json();
+        const s = await readJsonSafe<BroadcastSession[]>(sessRes);
         if (Array.isArray(s)) setSessions(s);
       }
     } catch {
@@ -2265,6 +2799,42 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const performAdminAction = useCallback((action: 'kick' | 'promote', targetId: string) => {
     socketRef.current?.emit('adminAction', { action, targetId });
   }, []);
+
+  const dismissUxTip = useCallback(() => {
+    setActiveUxTip(null);
+  }, []);
+
+  const reportUxFriction = useCallback(
+    (payload: {
+      screen: string;
+      intent: string;
+      dropOffStep: string;
+      resolution?: string;
+      triggerType: UXFrictionEvent['triggerType'];
+    }) => {
+      socketRef.current?.emit('ui:friction', {
+        channelId: activeChannelIdRef.current,
+        ...payload,
+      });
+    },
+    []
+  );
+
+  const refreshBotDashboard = useCallback(async () => {
+    if (!authTokenRef.current && !authUserRef.current) return;
+    try {
+      const res = await fetch('/api/bots/dashboard', {
+        credentials: 'include',
+        headers: actorHeaders(),
+      });
+      if (res.ok) {
+        const snap = await readJsonSafe<BotDashboardSnapshot>(res);
+        if (snap?.settings) setBotDashboard(snap);
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  }, [actorHeaders]);
 
   // Real HTML5 Podcast Playback
   const selectEpisode = useCallback((ep: PodcastEpisode & { likedByMe?: boolean }) => {
@@ -2289,9 +2859,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           notify('This episode has show notes only (no audio file attached yet).', 'info');
           return;
         }
+        setExternalPlayingMeta(null);
+        setActivePlayingAudioUrl(episode.audioUrl);
         const started = await player.play(episode.audioUrl, podcastVolume, 0);
         setIsPodcastPlaying(started);
-        if (started) {
+        if (!started) {
+          setActivePlayingAudioUrl(null);
+        } else {
           fetch(`/api/podcasts/${encodeURIComponent(episode.id)}/play`, {
             method: 'POST',
             credentials: 'include',
@@ -2300,7 +2874,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
-      if (isPodcastPlaying) {
+      if (isPodcastPlaying && activePlayingAudioUrl === target.audioUrl) {
         setIsPodcastPlaying(false);
         player.pause();
       } else {
@@ -2308,9 +2882,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           notify('Attach or record an audio track to play this episode.', 'info');
           return;
         }
+        setExternalPlayingMeta(null);
+        setActivePlayingAudioUrl(target.audioUrl);
         const started = await player.play(target.audioUrl, podcastVolume, podcastPositionSec);
         setIsPodcastPlaying(started);
-        if (started) {
+        if (!started) {
+          setActivePlayingAudioUrl(null);
+        } else {
           fetch(`/api/podcasts/${encodeURIComponent(target.id)}/play`, {
             method: 'POST',
             credentials: 'include',
@@ -2318,7 +2896,16 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [selectedEpisode, selectedEpisodeId, isPodcastPlaying, podcastVolume, podcastPositionSec, getAudioPlayer, notify]
+    [
+      selectedEpisode,
+      selectedEpisodeId,
+      isPodcastPlaying,
+      activePlayingAudioUrl,
+      podcastVolume,
+      podcastPositionSec,
+      getAudioPlayer,
+      notify,
+    ]
   );
 
   const seekPodcast = useCallback(
@@ -2357,9 +2944,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ text: clean }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{ error?: string }>(res);
         if (!res.ok) {
-          notify(data.error || 'Could not post comment.', 'error');
+          notify(data?.error || 'Could not post comment.', 'error');
           return false;
         }
         await fetchPodcasts();
@@ -2382,13 +2969,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ name, episodeId: initialEpisodeId }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{ error?: string; playlist?: PodcastPlaylist }>(res);
         if (!res.ok) {
-          notify(data.error || 'Could not create playlist.', 'error');
+          notify(data?.error || 'Could not create playlist.', 'error');
           return false;
         }
         await fetchPodcasts();
-        notify(`Saved playlist "${data.playlist.name}" created.`, 'success');
+        notify(`Saved playlist "${data?.playlist?.name || name}" created.`, 'success');
         return true;
       } catch {
         notify('Unable to create playlist.', 'error');
@@ -2407,13 +2994,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ episodeId }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{ error?: string; saved?: boolean }>(res);
         if (!res.ok) {
-          notify(data.error || 'Could not update playlist.', 'error');
+          notify(data?.error || 'Could not update playlist.', 'error');
           return;
         }
         await fetchPodcasts();
-        notify(data.saved ? 'Saved episode to playlist.' : 'Removed episode from playlist.', 'info');
+        notify(data?.saved ? 'Saved episode to playlist.' : 'Removed episode from playlist.', 'info');
       } catch {
         notify('Playlist update failed.', 'error');
       }
@@ -2456,15 +3043,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify(payload),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{ error?: string; episode?: PodcastEpisode }>(res);
         if (!res.ok) {
-          notify(data.error || 'Could not publish episode.', 'error');
+          notify(data?.error || 'Could not publish episode.', 'error');
           return false;
         }
         setAddPodcastModalOpen(false);
         await fetchPodcasts();
-        if (data.episode?.id) setSelectedEpisodeId(data.episode.id);
-        notify(`Published "${data.episode.title}".`, 'success');
+        if (data?.episode?.id) setSelectedEpisodeId(data.episode.id);
+        notify(`Published "${data?.episode?.title || payload.title}".`, 'success');
         return true;
       } catch {
         notify('Unable to publish episode right now.', 'error');
@@ -2487,14 +3074,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           headers: { 'Content-Type': 'application/json', ...actorHeaders() },
           body: JSON.stringify({ feedUrl, topic }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{
+          error?: string;
+          episodes?: PodcastEpisode[];
+          importedCount?: number;
+        }>(res);
         if (!res.ok) {
-          notify(data.error || 'Could not import RSS feed.', 'error');
+          notify(data?.error || 'Could not import RSS feed.', 'error');
           return false;
         }
         await fetchPodcasts();
-        if (data.episodes?.[0]?.id) setSelectedEpisodeId(data.episodes[0].id);
-        notify(`Imported ${data.importedCount} real episode(s) from RSS feed.`, 'success');
+        if (data?.episodes?.[0]?.id) setSelectedEpisodeId(data.episodes[0].id);
+        notify(`Imported ${data?.importedCount ?? 0} real episode(s) from RSS feed.`, 'success');
         return true;
       } catch {
         notify('Failed to import RSS feed.', 'error');
@@ -2510,14 +3101,108 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         openAuthModal('login', 'Sign in with a creator profile to cue podcasts to the Audio Channel.');
         return;
       }
+      const targetChannelId = activeChannelIdRef.current || 'main-stage';
       socketRef.current?.emit('channel:cue-podcast', {
-        channelId: activeChannelIdRef.current,
+        channelId: targetChannelId,
         episodeId,
       });
+      setRole('viewer');
+      setViewerSubTab('stage');
       setPreferredMediaChannel('audio');
-      notify('Cued episode onto active Audio Channel.', 'success');
+      notify('Cued episode onto Main Audio Channel.', 'success');
     },
-    [hasCreatorProfile, openAuthModal, notify]
+    [hasCreatorProfile, openAuthModal, notify, setRole]
+  );
+
+  const cueAudioToChannel = useCallback(
+    (
+      episode: {
+        id: string;
+        title: string;
+        showName: string;
+        host: string;
+        audioUrl: string;
+        coverUrl?: string;
+        durationSeconds?: number;
+        topic?: string;
+      },
+      channelId?: string
+    ) => {
+      if (!hasCreatorProfile) {
+        openAuthModal(
+          'login',
+          'Sign in with a creator profile to cue podcast broadcasts to the Main Audio Channel.'
+        );
+        return;
+      }
+      const targetChannelId = channelId || activeChannelIdRef.current || 'main-stage';
+      socketRef.current?.emit('channel:cue-podcast', {
+        channelId: targetChannelId,
+        episode,
+      });
+      setRole('viewer');
+      setViewerSubTab('stage');
+      setPreferredMediaChannel('audio');
+      playExternalAudio({
+        id: episode.id,
+        title: episode.title,
+        showName: episode.showName,
+        audioUrl: episode.audioUrl,
+        coverUrl: episode.coverUrl,
+        durationSeconds: episode.durationSeconds,
+      }).catch(() => {});
+      notify(`Cued "${episode.title}" to the Audio Channel.`, 'success');
+    },
+    [hasCreatorProfile, openAuthModal, playExternalAudio, setRole, notify]
+  );
+
+  const clearCuedAudioFromChannel = useCallback(
+    (channelId?: string) => {
+      if (!hasCreatorProfile) {
+        openAuthModal('login', 'Sign in with a creator profile to clear the cued broadcast.');
+        return;
+      }
+      const targetChannelId = channelId || activeChannelIdRef.current || 'main-stage';
+      socketRef.current?.emit('channel:clear-cued-audio', { channelId: targetChannelId });
+      const activeCh = channelsRef.current.find(c => c.id === targetChannelId);
+      if (activeCh?.cuedAudio && activePlayingAudioUrl === activeCh.cuedAudio.audioUrl) {
+        podcastPlayerRef.current?.pause();
+        setIsPodcastPlaying(false);
+        setActivePlayingAudioUrl(null);
+      }
+      notify('Cleared cued audio broadcast.', 'info');
+    },
+    [hasCreatorProfile, openAuthModal, activePlayingAudioUrl, notify]
+  );
+
+  const triggerAudioCueOnChannel = useCallback(
+    (cueId: string, channelId?: string): boolean => {
+      const preset = getAudioCuePreset(cueId);
+      if (!preset) return false;
+      if (!hasCreatorProfile) {
+        openAuthModal(
+          'login',
+          'Sign in with a creator profile to merge audio cues into the main stream feed.'
+        );
+        return false;
+      }
+      if (!socketRef.current?.connected) {
+        notify('Connecting to live studio server — please try again in a moment.', 'error');
+        return false;
+      }
+      const targetChannelId = channelId || activeChannelIdRef.current || 'main-stage';
+      socketRef.current.emit('channel:trigger-stinger', {
+        channelId: targetChannelId,
+        cueId: preset.id,
+      });
+      // Ensure the sender immediately hears the cue locally even if stage is muted
+      if (stageMutedRef.current) {
+        playAudioCue(preset.id, Math.max(30, podcastVolume));
+      }
+      notify(`Merged "${preset.label}" into Main Channel feed.`, 'success');
+      return true;
+    },
+    [hasCreatorProfile, openAuthModal, notify, podcastVolume]
   );
 
   const value = useMemo<StudioContextValue>(
@@ -2532,6 +3217,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setRole,
       socketId,
       connected,
+      hasConnectedOnce,
+      isBrowserOnline,
+      connectionError,
+      reconnectSocket,
+      actorHeaders,
       channels,
       activeChannelId,
       activeChannel,
@@ -2591,20 +3281,27 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       loginWithGoogle,
       updateProfile,
       logoutAccount,
-      googleChatAuthChecking,
-      googleChatToken,
-      googleChatUserEmail,
-      googleChatConnecting,
-      googleChatAuthNotice,
-      connectGoogleChat,
-      disconnectGoogleChat,
-      invalidateGoogleChatToken,
-      linkChannelGoogleChatSpace,
       profileModalOpen,
       profileModalLoading,
       inspectedProfile,
       openUserProfile,
       closeUserProfile,
+      inviteModalOpen,
+      inviteModalChannelId,
+      openInviteModal,
+      closeInviteModal,
+      inviteArrival,
+      dismissInviteArrival,
+      podcastChannels,
+      podcastChannelsLoading,
+      podcastChannelsError,
+      refreshPodcastChannels,
+      addPodcastChannelSub,
+      removePodcastChannelSub,
+      saveChannelEpisodeToCatalog,
+      activePlayingAudioUrl,
+      externalPlayingMeta,
+      playExternalAudio,
       joinChannel,
       subscribeChannelMedia,
       createDynamicChannel,
@@ -2622,6 +3319,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       createPoll,
       submitVote,
       closePoll,
+      myPollVote,
+      lastClosedPoll,
+      dismissClosedPoll,
+      qaQuestions,
+      myUpvotedQuestionIds,
+      submitQAQuestion,
+      toggleQAUpvote,
+      moderateQAQuestion,
       joinAsGuest,
       leaveGuestMode,
       toggleGuestMute,
@@ -2630,6 +3335,17 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       sessions,
       refreshAdminData,
       performAdminAction,
+      moderationState,
+      activeUxTip,
+      dismissUxTip,
+      helpWidgetOpen,
+      setHelpWidgetOpen,
+      helpButtonHidden,
+      setHelpButtonHidden,
+      reportUxFriction,
+      botDashboard,
+      setBotDashboard,
+      refreshBotDashboard,
       episodes,
       playlists,
       podcastSummary,
@@ -2659,6 +3375,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       importPodcastRssFeed,
       uploadStudioMedia,
       cuePodcastToChannel,
+      cueAudioToChannel,
+      clearCuedAudioFromChannel,
+      lastFiredStinger,
+      triggerAudioCueOnChannel,
       addPodcastModalOpen,
       setAddPodcastModalOpen,
       toasts,
@@ -2673,6 +3393,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setRole,
       socketId,
       connected,
+      hasConnectedOnce,
+      isBrowserOnline,
+      connectionError,
+      reconnectSocket,
+      actorHeaders,
       channels,
       activeChannelId,
       activeChannel,
@@ -2726,20 +3451,27 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       loginWithGoogle,
       updateProfile,
       logoutAccount,
-      googleChatAuthChecking,
-      googleChatToken,
-      googleChatUserEmail,
-      googleChatConnecting,
-      googleChatAuthNotice,
-      connectGoogleChat,
-      disconnectGoogleChat,
-      invalidateGoogleChatToken,
-      linkChannelGoogleChatSpace,
       profileModalOpen,
       profileModalLoading,
       inspectedProfile,
       openUserProfile,
       closeUserProfile,
+      inviteModalOpen,
+      inviteModalChannelId,
+      openInviteModal,
+      closeInviteModal,
+      inviteArrival,
+      dismissInviteArrival,
+      podcastChannels,
+      podcastChannelsLoading,
+      podcastChannelsError,
+      refreshPodcastChannels,
+      addPodcastChannelSub,
+      removePodcastChannelSub,
+      saveChannelEpisodeToCatalog,
+      activePlayingAudioUrl,
+      externalPlayingMeta,
+      playExternalAudio,
       joinChannel,
       subscribeChannelMedia,
       createDynamicChannel,
@@ -2757,6 +3489,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       createPoll,
       submitVote,
       closePoll,
+      myPollVote,
+      lastClosedPoll,
+      dismissClosedPoll,
+      qaQuestions,
+      myUpvotedQuestionIds,
+      submitQAQuestion,
+      toggleQAUpvote,
+      moderateQAQuestion,
       joinAsGuest,
       leaveGuestMode,
       toggleGuestMute,
@@ -2765,6 +3505,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       sessions,
       refreshAdminData,
       performAdminAction,
+      moderationState,
+      activeUxTip,
+      dismissUxTip,
+      helpWidgetOpen,
+      helpButtonHidden,
+      setHelpButtonHidden,
+      reportUxFriction,
+      botDashboard,
+      refreshBotDashboard,
       episodes,
       playlists,
       podcastSummary,
@@ -2789,6 +3538,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       importPodcastRssFeed,
       uploadStudioMedia,
       cuePodcastToChannel,
+      cueAudioToChannel,
+      clearCuedAudioFromChannel,
+      lastFiredStinger,
+      triggerAudioCueOnChannel,
       addPodcastModalOpen,
       toasts,
       notify,

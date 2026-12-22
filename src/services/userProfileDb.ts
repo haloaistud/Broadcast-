@@ -121,7 +121,6 @@ export async function syncFirebaseLoginAndProfile(
 
   const userPath = `users/${uid}`;
   const publicPath = `publicProfiles/${uid}`;
-  const adminPath = `admins/${uid}`;
 
   let userSnap;
   try {

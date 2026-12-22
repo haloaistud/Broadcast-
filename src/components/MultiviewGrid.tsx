@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Radio, Tv, Users, Volume2, VolumeX } from 'lucide-react';
+import { Plus, Radio, Share2, Tv, Users, Volume2, VolumeX } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import type { BroadcastChannelState } from '../types/studio';
 
@@ -7,15 +7,15 @@ const MultiviewTile: React.FC<{
   channel: BroadcastChannelState;
   stream?: MediaStream;
 }> = React.memo(({ channel, stream }) => {
-  const { joinChannel, setViewerSubTab, openUserProfile, subscribeChannelMedia } = useStudio();
+  const { joinChannel, setViewerSubTab, openUserProfile, openInviteModal, subscribeChannelMedia } = useStudio();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [tileMuted, setTileMuted] = useState(true);
 
   useEffect(() => {
-    if (channel.isLive && !stream) {
+    if (channel.isLive && channel.broadcasterId && !stream) {
       subscribeChannelMedia(channel.id);
     }
-  }, [channel.id, channel.isLive, stream, subscribeChannelMedia]);
+  }, [channel.id, channel.isLive, channel.broadcasterId, stream, subscribeChannelMedia]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -37,14 +37,14 @@ const MultiviewTile: React.FC<{
           muted={tileMuted}
           className={stream ? 'h-full w-full object-cover' : 'sr-only'}
         />
-        {!stream && (
+        {!stream ? (
           <div className="flex flex-col items-center justify-center px-4 text-center">
             <Radio className={`h-7 w-7 mb-2 ${channel.isLive ? 'text-red-400' : 'text-slate-600'}`} />
             <p className="text-xs font-medium text-slate-300">
-              {channel.isLive ? 'Live Audio / Video Feed Syncing...' : 'Channel Unclaimed Standby'}
+              {channel.isLive ? 'Live Audio / Video Feed Syncing...' : 'Channel Standby'}
             </p>
           </div>
-        )}
+        ) : null}
 
         {/* Scrim overlay */}
         <div className="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/70 to-transparent" />
@@ -107,16 +107,26 @@ const MultiviewTile: React.FC<{
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            joinChannel(channel.id);
-            setViewerSubTab('stage');
-          }}
-          className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 whitespace-nowrap shrink-0"
-        >
-          Open Stage
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => openInviteModal(channel.id)}
+            aria-label={`Invite friends to ${channel.name}`}
+            className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-[#0B0F17] p-1.5 text-slate-300 hover:text-white"
+          >
+            <Share2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              joinChannel(channel.id);
+              setViewerSubTab('stage');
+            }}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 whitespace-nowrap"
+          >
+            Open Stage
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -140,7 +150,7 @@ export const MultiviewGrid: React.FC = () => {
         <div>
           <h1 className="font-heading text-xl font-bold text-white">Live & Dynamic Channels</h1>
           <p className="text-xs text-slate-400">
-            Only active Main Channel and real creator-launched rooms appear here — zero mock placeholder channels.
+            Main Channel and creator-launched live rooms.
           </p>
         </div>
 

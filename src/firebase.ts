@@ -15,62 +15,6 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const GOOGLE_CHAT_PROJECT_ID = firebaseConfig.projectId;
-export const GOOGLE_CHAT_CONSOLE_URL = `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${encodeURIComponent(
-  firebaseConfig.projectId
-)}`;
-
-/**
- * Full set of user-level Google Chat scopes configured for this application's OAuth client.
- */
-export const SCOPES: readonly string[] = [
-  'https://www.googleapis.com/auth/chat.admin.delete',
-  'https://www.googleapis.com/auth/chat.admin.memberships',
-  'https://www.googleapis.com/auth/chat.admin.memberships.readonly',
-  'https://www.googleapis.com/auth/chat.admin.spaces',
-  'https://www.googleapis.com/auth/chat.admin.spaces.readonly',
-  'https://www.googleapis.com/auth/chat.customemojis',
-  'https://www.googleapis.com/auth/chat.customemojis.readonly',
-  'https://www.googleapis.com/auth/chat.delete',
-  'https://www.googleapis.com/auth/chat.memberships',
-  'https://www.googleapis.com/auth/chat.memberships.app',
-  'https://www.googleapis.com/auth/chat.memberships.readonly',
-  'https://www.googleapis.com/auth/chat.messages',
-  'https://www.googleapis.com/auth/chat.messages.create',
-  'https://www.googleapis.com/auth/chat.messages.reactions',
-  'https://www.googleapis.com/auth/chat.messages.reactions.create',
-  'https://www.googleapis.com/auth/chat.messages.reactions.readonly',
-  'https://www.googleapis.com/auth/chat.messages.readonly',
-  'https://www.googleapis.com/auth/chat.spaces',
-  'https://www.googleapis.com/auth/chat.spaces.create',
-  'https://www.googleapis.com/auth/chat.spaces.readonly',
-  'https://www.googleapis.com/auth/chat.users.readstate',
-  'https://www.googleapis.com/auth/chat.users.readstate.readonly',
-  'https://www.googleapis.com/auth/chat.users.sections',
-  'https://www.googleapis.com/auth/chat.users.sections.readonly',
-  'https://www.googleapis.com/auth/chat.users.spacesettings',
-];
-
-/**
- * Standard non-admin scopes used by default so regular Workspace members can browse spaces,
- * read/send/delete their own messages, react, and view member names without requiring admin consent.
- */
-export const CORE_GOOGLE_CHAT_SCOPES: readonly string[] = [
-  'https://www.googleapis.com/auth/chat.spaces.readonly',
-  'https://www.googleapis.com/auth/chat.spaces.create',
-  'https://www.googleapis.com/auth/chat.messages',
-  'https://www.googleapis.com/auth/chat.messages.reactions',
-  'https://www.googleapis.com/auth/chat.memberships.readonly',
-];
-
-export function createGoogleChatProvider(includeAdminScopes = false): GoogleAuthProvider {
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-  const requested = includeAdminScopes ? SCOPES : CORE_GOOGLE_CHAT_SCOPES;
-  requested.forEach(scope => provider.addScope(scope));
-  return provider;
-}
-
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

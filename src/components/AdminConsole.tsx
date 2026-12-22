@@ -1,8 +1,12 @@
-import React, { useEffect } from 'react';
-import { RefreshCw, Shield, Star, UserX } from 'lucide-react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { Bot, RefreshCw, Shield, Star, UserX } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
 import { formatDuration } from '../utils/format';
+
+const BotOrchestratorPanel = lazy(() =>
+  import('./BotOrchestratorPanel').then(m => ({ default: m.BotOrchestratorPanel }))
+);
 
 export const AdminConsole: React.FC = () => {
   const {
@@ -10,17 +14,24 @@ export const AdminConsole: React.FC = () => {
     sessions,
     connectedUsers,
     channels,
+    botDashboard,
     refreshAdminData,
+    refreshBotDashboard,
     performAdminAction,
     socketId,
   } = useStudio();
 
+  const [tab, setTab] = useState<'overview' | 'bots'>('overview');
+
   useEffect(() => {
     refreshAdminData();
-  }, [refreshAdminData]);
+    refreshBotDashboard();
+  }, [refreshAdminData, refreshBotDashboard]);
 
   const history = platformStats?.viewershipHistory || [];
   const maxViewers = Math.max(1, ...history.map(h => h.viewers));
+  const openEscalations =
+    botDashboard?.escalations?.filter(e => e.status === 'open').length ?? 0;
 
   return (
     <div className="space-y-6">
@@ -31,19 +42,61 @@ export const AdminConsole: React.FC = () => {
             Admin Operations Console
           </h1>
           <p className="text-xs text-slate-400">
-            Real-time room telemetry, connected participant directory (click any user for profile), and moderation controls.
+            Real-time room telemetry, connected participant directory, and 3-tier bot orchestrator controls.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={refreshAdminData}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.06] shrink-0"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh Telemetry
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#111827] p-1">
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                tab === 'overview' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Telemetry &amp; Users
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('bots')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                tab === 'bots' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Bot className="h-3.5 w-3.5" />
+              Bot Orchestrator
+              {openEscalations > 0 && (
+                <span className="font-mono text-[10px] text-amber-300 tabular-nums">
+                  ({openEscalations})
+                </span>
+              )}
+            </button>
+          </div>
+          {tab === 'overview' && (
+            <button
+              type="button"
+              onClick={refreshAdminData}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.06] shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh Telemetry
+            </button>
+          )}
+        </div>
       </div>
 
+      {tab === 'bots' ? (
+        <Suspense
+          fallback={
+            <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-8 text-center text-xs text-slate-400">
+              Loading Bot Orchestrator...
+            </div>
+          }
+        >
+          <BotOrchestratorPanel />
+        </Suspense>
+      ) : (
+        <>
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl border border-white/[0.08] bg-[#111827] p-4">
@@ -119,7 +172,7 @@ export const AdminConsole: React.FC = () => {
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-[#0B0F17] text-[11px] uppercase tracking-wider text-slate-400">
+            <thead className="bg-[#0B0F17] text-[11px] font-medium text-slate-400">
               <tr>
                 <th className="px-4 py-2.5">Participant</th>
                 <th className="px-4 py-2.5">Role</th>
@@ -193,7 +246,7 @@ export const AdminConsole: React.FC = () => {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-[#0B0F17] text-[11px] uppercase tracking-wider text-slate-400">
+              <thead className="bg-[#0B0F17] text-[11px] font-medium text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Session</th>
                   <th className="px-4 py-2.5">Date</th>
@@ -217,6 +270,8 @@ export const AdminConsole: React.FC = () => {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

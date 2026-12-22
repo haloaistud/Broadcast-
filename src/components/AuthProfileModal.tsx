@@ -279,8 +279,8 @@ export const AuthProfileModal: React.FC = () => {
 
               {loginHistory.length > 0 && (
                 <div className="rounded-lg border border-white/[0.08] bg-[#0B0F17] p-3 space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Recent Saved Login Sessions
+                  <div className="text-[11px] font-semibold text-slate-400">
+                    Recent saved login sessions
                   </div>
                   <div className="space-y-1 max-h-28 overflow-y-auto">
                     {loginHistory.slice(0, 5).map(evt => (

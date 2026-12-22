@@ -4,10 +4,14 @@ import type { Server } from 'socket.io';
 import {
   broadcastSessions,
   channels,
+  createOrUpdateInvite,
   getAllSerializedChannels,
   getAuthenticatedUserFromToken,
+  getInviteSummary,
   requireAuth,
   requireCreatorProfile,
+  resolveActorIdentity,
+  trackInviteVisit,
 } from '../store';
 import { extractSessionToken } from '../security';
 import { buildPlatformAnalyticsPayload, serverStartedAt } from '../realtime';
@@ -175,6 +179,74 @@ export function createStudioRouter(io: Server): Router {
     } catch (e) {
       console.error('API error:', e);
       res.status(500).json({ error: 'Internal Server Error' });
+    }
+  });
+
+  // Shareable user invite link creation & real referral tracking
+  router.post('/invites/create', (req: Request, res: Response) => {
+    try {
+      const actor = resolveActorIdentity(req);
+      const channelId = String(req.body?.channelId || 'main-stage').trim().slice(0, 64);
+      if (!channels.has(channelId)) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+      const inviterName = String(req.body?.inviterName || actor.name || 'Host').trim().slice(0, 40);
+      const customTagline = String(req.body?.customTagline || '').trim().slice(0, 120);
+      const invite = createOrUpdateInvite({
+        channelId,
+        actorId: actor.id,
+        inviterName,
+        customTagline,
+      });
+      res.json({
+        invite,
+        summary: getInviteSummary(channelId),
+      });
+    } catch (err) {
+      console.error('Invite create error:', err);
+      res.status(500).json({ error: 'Unable to create invite link right now.' });
+    }
+  });
+
+  router.post('/invites/track', (req: Request, res: Response) => {
+    try {
+      const actor = resolveActorIdentity(req);
+      const code = String(req.body?.code || '').trim().toLowerCase().slice(0, 32);
+      if (!/^[a-z0-9_-]{3,32}$/.test(code)) {
+        res.status(400).json({ error: 'Invalid invite code.' });
+        return;
+      }
+      const channelId = req.body?.channelId
+        ? String(req.body.channelId).trim().slice(0, 64)
+        : undefined;
+      const event = req.body?.event === 'join' ? 'join' : 'click';
+      const invite = trackInviteVisit({
+        code,
+        channelId,
+        actorKey: actor.id,
+        event,
+      });
+      if (!invite) {
+        res.status(404).json({ error: 'Invite or target channel not found.' });
+        return;
+      }
+      res.json({ invite });
+    } catch (err) {
+      console.error('Invite track error:', err);
+      res.status(500).json({ error: 'Unable to track invite.' });
+    }
+  });
+
+  router.get('/invites/summary', (req: Request, res: Response) => {
+    try {
+      const channelId = req.query?.channelId
+        ? String(req.query.channelId).trim().slice(0, 64)
+        : undefined;
+      res.json({ summary: getInviteSummary(channelId) });
+    } catch (err) {
+      console.error('Invite summary error:', err);
+      res.status(500).json({ error: 'Unable to load invite stats.' });
     }
   });
 

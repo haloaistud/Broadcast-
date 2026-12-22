@@ -3,13 +3,17 @@ import type {
   BroadcastSession,
   ChannelGuest,
   ChatMessage,
-  LinkedGoogleChatSpace,
+  CuedAudioBroadcast,
+  InviteRecord,
+  InviteSummary,
   PodcastComment,
   PodcastEpisode,
   PodcastPlaylist,
   Poll,
   ProfileLinks,
   PublicUserProfile,
+  QAModerationAction,
+  QAQuestion,
   TelemetrySample,
 } from '../src/types/studio';
 
@@ -18,15 +22,23 @@ export type {
   BroadcastSession,
   ChannelGuest,
   ChatMessage,
-  LinkedGoogleChatSpace,
+  CuedAudioBroadcast,
+  InviteRecord,
+  InviteSummary,
   PodcastComment,
   PodcastEpisode,
   PodcastPlaylist,
   Poll,
   ProfileLinks,
   PublicUserProfile,
+  QAModerationAction,
+  QAQuestion,
   TelemetrySample,
 };
+
+export interface QAQuestionRecord extends QAQuestion {
+  upvoterKeys: Set<string>;
+}
 
 export interface BroadcastChannelRecord {
   id: string;
@@ -34,13 +46,14 @@ export interface BroadcastChannelRecord {
   topic: string;
   hostName: string;
   hostProfileId: string | null;
-  slotType: 'main' | 'custom';
+  slotType: 'main' | 'podcast' | 'custom';
   broadcasterId: string | null;
   isLive: boolean;
   startTime: number | null;
   scene: string;
   lowerThird: { enabled: boolean; text: string };
   audioChannels: { hostMic: number; micMuted: boolean };
+  cuedAudio: CuedAudioBroadcast | null;
   themeColor: string;
   viewerIds: Set<string>;
   peakViewers: number;
@@ -49,7 +62,8 @@ export interface BroadcastChannelRecord {
   chatHistory: ChatMessage[];
   pinnedMessage: ChatMessage | null;
   activePoll: Poll | null;
-  googleChatSpace: LinkedGoogleChatSpace | null;
+  pollVoters: Map<string, number>;
+  qaQuestions: QAQuestionRecord[];
 }
 
 export interface UserAccount {

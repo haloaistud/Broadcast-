@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart2,
@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Headphones,
+  Megaphone,
   Mic,
   MicOff,
   MonitorUp,
@@ -23,8 +24,15 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { UserAvatarBadge } from './UserAvatarBadge';
-import { GoogleChatPanel } from './GoogleChatPanel';
-import { copyTextSafe, formatClockTime, formatDuration } from '../utils/format';
+import {
+  CompactSidebarPollBanner,
+  HighlightedQABanner,
+} from './PollAndQAWidget';
+import { copyTextSafe, formatClockTime, formatDuration, readJsonSafe } from '../utils/format';
+
+const PollAndQAWidget = lazy(() =>
+  import('./PollAndQAWidget').then(m => ({ default: m.PollAndQAWidget }))
+);
 import type { StreamSourceMode } from '../types/studio';
 
 const TOPIC_OPTIONS = ['#LiveMusic', '#TechTalks', '#Podcasts', '#Gaming', 'General'];
@@ -71,11 +79,14 @@ export const BroadcasterStudio: React.FC = () => {
     sendChatMessage,
     createPoll,
     closePoll,
+    qaQuestions,
     removeGuestAsHost,
     connectedUsers,
     openUserProfile,
+    openInviteModal,
     episodes,
     cuePodcastToChannel,
+    reportUxFriction,
     notify,
   } = useStudio();
 
@@ -98,12 +109,20 @@ export const BroadcasterStudio: React.FC = () => {
 
   // Chat
   const [chatInput, setChatInput] = useState('');
-  const [chatTab, setChatTab] = useState<'room' | 'google'>('room');
+  const [chatTab, setChatTab] = useState<'room' | 'engage'>('room');
+  const [broadcastBusy, setBroadcastBusy] = useState(false);
 
   // Multi-stream RTMP verifier
   const [ytUrl, setYtUrl] = useState('rtmp://a.rtmp.youtube.com/live2');
   const [ytKey, setYtKey] = useState('');
   const [rtmpStatus, setRtmpStatus] = useState<string | null>(null);
+  const [verifyingRtmp, setVerifyingRtmp] = useState(false);
+
+  const openQACount = useMemo(
+    () => qaQuestions.filter(q => q.status !== 'answered').length,
+    [qaQuestions]
+  );
+  const engageBadgeCount = openQACount + (activeChannel?.activePoll ? 1 : 0);
 
   const broadcastingChannel = useMemo(
     () => channels.find(c => c.id === broadcastingChannelId) || activeChannel,
@@ -138,6 +157,27 @@ export const BroadcasterStudio: React.FC = () => {
     }
   }, [authUser?.displayName, hostName]);
 
+  const wentLiveRef = useRef(isBroadcasting);
+  const previewedRef = useRef(isPreviewingCamera);
+  useEffect(() => {
+    if (isBroadcasting) wentLiveRef.current = true;
+    if (isPreviewingCamera) previewedRef.current = true;
+  }, [isBroadcasting, isPreviewingCamera]);
+
+  useEffect(() => {
+    return () => {
+      if (previewedRef.current && !wentLiveRef.current) {
+        reportUxFriction({
+          screen: 'broadcaster',
+          intent: 'go_live',
+          dropOffStep: 'exited_after_preview',
+          resolution: 'inline_tip_shown',
+          triggerType: 'abandoned_setup',
+        });
+      }
+    };
+  }, [reportUxFriction]);
+
   useEffect(() => {
     if (!isBroadcasting || !broadcastingChannel?.startTime) {
       setElapsedSec(0);
@@ -154,15 +194,21 @@ export const BroadcasterStudio: React.FC = () => {
   }, [isBroadcasting, broadcastingChannel?.startTime]);
 
   const handleStartOrStop = async () => {
-    if (isBroadcasting) {
-      stopLiveBroadcast();
-    } else {
-      await startLiveBroadcast(
-        activeChannelId,
-        channelName,
-        channelTopic,
-        hostName || authUser?.displayName || 'Creator'
-      );
+    if (broadcastBusy) return;
+    setBroadcastBusy(true);
+    try {
+      if (isBroadcasting) {
+        stopLiveBroadcast();
+      } else {
+        await startLiveBroadcast(
+          activeChannelId,
+          channelName,
+          channelTopic,
+          hostName || authUser?.displayName || 'Creator'
+        );
+      }
+    } finally {
+      setBroadcastBusy(false);
     }
   };
 
@@ -200,6 +246,9 @@ export const BroadcasterStudio: React.FC = () => {
 
   const handleVerifyRtmp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (verifyingRtmp) return;
+    setVerifyingRtmp(true);
+    setRtmpStatus(null);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -215,10 +264,18 @@ export const BroadcasterStudio: React.FC = () => {
           destinations: [{ platform: 'YouTube Live', url: ytUrl, key: ytKey }],
         }),
       });
-      const data = await res.json();
-      setRtmpStatus(data.success ? 'RTMP Endpoint Verified Ready' : data.error || 'Invalid RTMP URL or Stream Key');
+      const data = await readJsonSafe<{ success?: boolean; error?: string }>(res);
+      if (!res.ok) {
+        setRtmpStatus(data?.error || 'Unable to verify RTMP endpoint right now.');
+        return;
+      }
+      setRtmpStatus(
+        data?.success ? 'RTMP Endpoint Verified Ready' : data?.error || 'Invalid RTMP URL or Stream Key'
+      );
     } catch {
-      setRtmpStatus('Verification failed');
+      setRtmpStatus('Verification failed — check your connection and try again.');
+    } finally {
+      setVerifyingRtmp(false);
     }
   };
 
@@ -249,9 +306,20 @@ export const BroadcasterStudio: React.FC = () => {
           )}
           <button
             type="button"
+            onClick={() => openInviteModal(activeChannelId)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+          >
+            <Megaphone className="h-3.5 w-3.5" />
+            Promote &amp; Invite
+          </button>
+          <button
+            type="button"
             onClick={() =>
               copyTextSafe(`${window.location.origin}/?channel=${encodeURIComponent(activeChannelId)}`).then(
-                ok => ok && notify('Stage URL copied.', 'success')
+                ok =>
+                  ok
+                    ? notify('Stage URL copied.', 'success')
+                    : notify('Could not copy URL — check clipboard permissions.', 'error')
               )
             }
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-xs text-slate-300 hover:text-white"
@@ -261,13 +329,14 @@ export const BroadcasterStudio: React.FC = () => {
           </button>
           <button
             type="button"
+            disabled={broadcastBusy}
             onClick={handleStartOrStop}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white transition ${
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-50 ${
               isBroadcasting ? 'bg-red-600 hover:bg-red-500' : 'bg-indigo-600 hover:bg-indigo-500'
             }`}
           >
             {isBroadcasting ? <Square className="h-3.5 w-3.5" /> : <Radio className="h-3.5 w-3.5" />}
-            {isBroadcasting ? 'End Broadcast' : 'Go Live Now'}
+            {broadcastBusy ? 'Updating...' : isBroadcasting ? 'End Broadcast' : 'Go Live Now'}
           </button>
         </div>
       </div>
@@ -568,7 +637,7 @@ export const BroadcasterStudio: React.FC = () => {
                     >
                       {ch.name} <span className="text-slate-500">· {ch.topic}</span>
                     </button>
-                    {ch.id !== 'main-stage' && (
+                    {ch.slotType === 'custom' && (
                       <button
                         type="button"
                         onClick={() => deleteDynamicChannel(ch.id)}
@@ -722,47 +791,57 @@ export const BroadcasterStudio: React.FC = () => {
             </form>
           </div>
 
-          {/* Broadcaster Chat Feed (Room Chat / Google Chat) */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-[460px] overflow-hidden">
-            <div className="border-b border-white/[0.08] px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-white truncate">Host Chat</span>
-              <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#0B0F17] p-0.5 shrink-0">
+          {/* Broadcaster Chat Feed (Chat / Polls & Q&A) */}
+          <div className="rounded-xl border border-white/[0.08] bg-[#111827] flex flex-col h-[500px] overflow-hidden">
+            <div className="border-b border-white/[0.08] px-3 py-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white truncate">Host Chat &amp; Q&amp;A</span>
+              </div>
+              <div className="grid grid-cols-2 gap-0.5 rounded-lg border border-white/[0.08] bg-[#0B0F17] p-0.5">
                 <button
                   type="button"
                   onClick={() => setChatTab('room')}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
                     chatTab === 'room'
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  Room Chat
+                  Chat
                 </button>
                 <button
                   type="button"
-                  onClick={() => setChatTab('google')}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    chatTab === 'google'
-                      ? 'bg-emerald-600 text-white'
+                  onClick={() => setChatTab('engage')}
+                  className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                    chatTab === 'engage'
+                      ? 'bg-indigo-600 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  <span>Google Chat</span>
-                  {activeChannel?.googleChatSpace && (
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        chatTab === 'google' ? 'bg-white' : 'bg-emerald-400'
-                      }`}
-                    />
+                  <span>Polls &amp; Q&amp;A</span>
+                  {engageBadgeCount > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-85">
+                      ({engageBadgeCount})
+                    </span>
                   )}
                 </button>
               </div>
             </div>
 
-            {chatTab === 'google' ? (
-              <GoogleChatPanel mode="broadcaster" />
+            {chatTab === 'engage' ? (
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                    Loading polls &amp; Q&amp;A...
+                  </div>
+                }
+              >
+                <PollAndQAWidget mode="broadcaster" />
+              </Suspense>
             ) : (
               <>
+                <CompactSidebarPollBanner onOpenFull={() => setChatTab('engage')} />
+                <HighlightedQABanner onOpenQA={() => setChatTab('engage')} />
                 <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2">
                   {messages.length === 0 ? (
                     <p className="text-center text-xs text-slate-500 pt-10">
@@ -775,15 +854,23 @@ export const BroadcasterStudio: React.FC = () => {
                           type="button"
                           onClick={() =>
                             m.senderId !== 'system' &&
+                            !m.isBot &&
                             openUserProfile(m.senderProfileId || m.senderId, {
                               displayName: m.username,
                               avatarColor: m.senderAvatarColor,
                             })
                           }
-                          className="font-semibold text-indigo-300 hover:underline mr-1.5"
+                          className={`font-semibold mr-1 ${
+                            m.isBot ? 'text-slate-200' : 'text-indigo-300 hover:underline'
+                          }`}
                         >
-                          {m.username}:
+                          {m.username}
                         </button>
+                        {m.isBot && (
+                          <span className="mr-1.5 rounded border border-white/10 bg-[#0B0F17] px-1 py-px text-[9px] font-medium text-slate-400">
+                            Bot
+                          </span>
+                        )}
                         <span className="text-slate-200">{m.text}</span>
                         <span className="ml-1.5 text-[10px] text-slate-500 tabular-nums">
                           {formatClockTime(m.timestamp)}
@@ -842,9 +929,10 @@ export const BroadcasterStudio: React.FC = () => {
             />
             <button
               type="submit"
-              className="w-full rounded-lg border border-white/10 bg-white/[0.06] py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.1]"
+              disabled={verifyingRtmp}
+              className="w-full rounded-lg border border-white/10 bg-white/[0.06] py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.1] disabled:opacity-50"
             >
-              Verify Destination
+              {verifyingRtmp ? 'Verifying...' : 'Verify Destination'}
             </button>
             {rtmpStatus && <p className="text-[11px] text-indigo-300">{rtmpStatus}</p>}
           </form>

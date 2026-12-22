@@ -1,5 +1,11 @@
 import type { Server, Socket } from 'socket.io';
-import type { ChannelGuest, ChatMessage } from '../types';
+import type {
+  BroadcastChannelRecord,
+  ChannelGuest,
+  ChatMessage,
+  QAModerationAction,
+  QAQuestionRecord,
+} from '../types';
 import {
   channels,
   createChannelRecord,
@@ -9,10 +15,10 @@ import {
   podcastEpisodes,
   recordCompletedBroadcastSession,
   resolveAuthenticatedUserAsync,
-  sanitizeGoogleChatSpace,
   serializeChannel,
+  serializeQAQuestion,
 } from '../store';
-import { parseCookieHeader, SESSION_COOKIE_NAME } from '../security';
+import { parseCookieHeader, sanitizeHttpUrl, SESSION_COOKIE_NAME } from '../security';
 import {
   broadcastAnalyticsUpdate,
   broadcastChannelsSync,
@@ -23,6 +29,17 @@ import {
   getPrimaryStreamState,
   recordChatMessageTimestamp,
 } from '../realtime';
+import {
+  checkInboundChatModeration,
+  getUserModerationState,
+  onHumanChatMessage,
+  onHumanUserJoined,
+  onPollCreated,
+  onStreamStarted,
+  triggerUxTipAndLog,
+} from '../botOrchestrator';
+
+import { AUDIO_CUE_PRESET_MAP } from '../../src/utils/audioCueEngine';
 
 let userCounter = 0;
 
@@ -66,6 +83,37 @@ export function registerSocketHandlers(io: Server) {
       Boolean(socket.data?.authenticated && socket.data?.profileCompleted);
     const isSocketAdmin = () => Boolean(hasCreatorProfile() && socket.data?.isAdmin);
 
+    const getVoterKeyForSocket = (sock: Socket) =>
+      String(sock.data?.userId || sock.id);
+
+    const canManageChannelEngagement = (ch: BroadcastChannelRecord) =>
+      ch.broadcasterId === socket.id ||
+      (!ch.broadcasterId &&
+        (ch.hostProfileId === socket.data.userId || ch.slotType === 'main' || isSocketAdmin())) ||
+      isSocketAdmin();
+
+    const buildEngagementPayloadForSocket = (sock: Socket, ch: BroadcastChannelRecord) => {
+      const voterKey = getVoterKeyForSocket(sock);
+      const savedVote = ch.activePoll ? ch.pollVoters.get(voterKey) : undefined;
+      return {
+        qaQuestions: ch.qaQuestions.map(serializeQAQuestion),
+        myPollVote: typeof savedVote === 'number' ? savedVote : null,
+        myUpvotedQuestionIds: ch.qaQuestions
+          .filter(q => q.upvoterKeys.has(voterKey))
+          .map(q => q.id),
+      };
+    };
+
+    const emitEngagementSync = (sock: Socket, channelId?: string | null) => {
+      if (!channelId) return;
+      const ch = channels.get(channelId);
+      if (!ch) return;
+      sock.emit('engagement:sync', {
+        channelId: ch.id,
+        ...buildEngagementPayloadForSocket(sock, ch),
+      });
+    };
+
     const stopSocketBroadcastIfAny = () => {
       const bcId = socket.data.broadcasterChannelId;
       if (!bcId) return;
@@ -86,18 +134,25 @@ export function registerSocketHandlers(io: Server) {
             ended_at: new Date().toISOString(),
           });
         }
-        ch.isLive = false;
         ch.broadcasterId = null;
-        ch.startTime = null;
         ch.peakViewers = 0;
+        ch.isLive = false;
+        ch.startTime = null;
+        const endedPoll = ch.activePoll;
         ch.activePoll = null;
+        ch.pollVoters.clear();
         if (ch.slotType === 'main') {
           ch.hostName = '';
           ch.hostProfileId = null;
         }
         socket.data.broadcasterChannelId = null;
         io.emit('channel:updated', serializeChannel(ch));
-        io.to(`channel:${ch.id}`).emit('pollClosed', { channelId: ch.id });
+        if (endedPoll) {
+          io.to(`channel:${ch.id}`).emit('pollClosed', {
+            channelId: ch.id,
+            finalPoll: endedPoll,
+          });
+        }
         io.emit('stream-status', getPrimaryStreamState());
         broadcastChannelsSync(io);
       }
@@ -137,7 +192,13 @@ export function registerSocketHandlers(io: Server) {
         channel: serializeChannel(ch),
         chatHistory: ch.chatHistory,
         participants: getChannelParticipants(io, targetId),
+        ...buildEngagementPayloadForSocket(socket, ch),
       });
+      socket.emit(
+        'chat:moderation-state',
+        getUserModerationState(getVoterKeyForSocket(socket), targetId)
+      );
+      onHumanUserJoined(io, targetId, socket.data.username || 'Guest', Boolean(socket.data.authenticated));
 
       broadcastChannelsSync(io);
       emitChannelPresence(io, targetId);
@@ -195,7 +256,10 @@ export function registerSocketHandlers(io: Server) {
         if (user.profileCompleted) {
           socket.emit('analytics:update', buildPlatformAnalyticsPayload(io));
         }
-        if (socket.data.activeChannelId) emitChannelPresence(io, socket.data.activeChannelId);
+        if (socket.data.activeChannelId) {
+          emitChannelPresence(io, socket.data.activeChannelId);
+          emitEngagementSync(socket, socket.data.activeChannelId);
+        }
         broadcastPlatformUsers(io);
       })
     );
@@ -211,7 +275,10 @@ export function registerSocketHandlers(io: Server) {
         socket.data.avatarColor = '#64748b';
         socket.data.role = 'viewer';
         socket.data.username = `Guest_${userCounter}`;
-        if (socket.data.activeChannelId) emitChannelPresence(io, socket.data.activeChannelId);
+        if (socket.data.activeChannelId) {
+          emitChannelPresence(io, socket.data.activeChannelId);
+          emitEngagementSync(socket, socket.data.activeChannelId);
+        }
         broadcastPlatformUsers(io);
         broadcastAnalyticsUpdate(io);
       })
@@ -220,8 +287,17 @@ export function registerSocketHandlers(io: Server) {
     socket.on(
       'channel:join',
       safeHandler(async ({ channelId }: { channelId?: string } = {}) => {
-        if (!channelId || !channels.has(channelId)) return;
-        joinChannelRoom(channelId);
+        if (!channelId || typeof channelId !== 'string') return;
+        const cleanId = channelId.trim().slice(0, 64);
+        if (!channels.has(cleanId)) {
+          socket.emit('channel:not-found', {
+            channelId: cleanId,
+            message: 'That channel is no longer available. Returned to the Main Channel.',
+          });
+          joinChannelRoom(defaultChannelId);
+          return;
+        }
+        joinChannelRoom(cleanId);
       })
     );
 
@@ -314,6 +390,7 @@ export function registerSocketHandlers(io: Server) {
               channel: serializeChannel(mainCh),
               chatHistory: mainCh.chatHistory,
               participants: getChannelParticipants(io, defaultChannelId),
+              ...buildEngagementPayloadForSocket(sock, mainCh),
             });
           }
           if (sock.data?.broadcasterChannelId === channelId) {
@@ -427,8 +504,8 @@ export function registerSocketHandlers(io: Server) {
         if (socket.data.broadcasterChannelId && socket.data.broadcasterChannelId !== ch.id) {
           const oldCh = channels.get(socket.data.broadcasterChannelId);
           if (oldCh && oldCh.broadcasterId === socket.id) {
-            oldCh.isLive = false;
             oldCh.broadcasterId = null;
+            oldCh.isLive = false;
             oldCh.startTime = null;
             if (oldCh.slotType === 'main') {
               oldCh.hostName = '';
@@ -478,6 +555,7 @@ export function registerSocketHandlers(io: Server) {
         io.emit('stream-status', getPrimaryStreamState());
         broadcastPlatformUsers(io);
         broadcastAnalyticsUpdate(io);
+        onStreamStarted(io, ch.id);
       })
     );
 
@@ -555,25 +633,7 @@ export function registerSocketHandlers(io: Server) {
             micMuted: Boolean(payload.audioChannels.micMuted ?? ch.audioChannels.micMuted),
           };
         }
-        let googleChatSpaceUpdated = false;
-        if (payload.googleChatSpace !== undefined) {
-          if (payload.googleChatSpace === null) {
-            ch.googleChatSpace = null;
-            googleChatSpaceUpdated = true;
-          } else {
-            const sanitizedSpace = sanitizeGoogleChatSpace(payload.googleChatSpace);
-            if (!sanitizedSpace) {
-              socket.emit('serverError', {
-                message: 'Invalid Google Chat space reference.',
-              });
-              return;
-            }
-            ch.googleChatSpace = sanitizedSpace;
-            googleChatSpaceUpdated = true;
-          }
-        }
-
-        if (ch.slotType === 'custom' || googleChatSpaceUpdated) persistChannels();
+        if (ch.slotType === 'custom') persistChannels();
         broadcastChannelsSync(io);
         io.emit('channel:updated', serializeChannel(ch));
       })
@@ -581,48 +641,209 @@ export function registerSocketHandlers(io: Server) {
 
     socket.on(
       'channel:cue-podcast',
-      safeHandler(async ({ channelId, episodeId }: { channelId?: string; episodeId?: string } = {}) => {
+      safeHandler(
+        async (payload: {
+          channelId?: string;
+          episodeId?: string;
+          episode?: {
+            id?: string;
+            title?: string;
+            showName?: string;
+            host?: string;
+            audioUrl?: string;
+            coverUrl?: string;
+            durationSeconds?: number;
+            topic?: string;
+          };
+        } = {}) => {
+          if (!hasCreatorProfile()) {
+            socket.emit('auth:required', {
+              requestedRole: 'broadcaster',
+              message: 'Log in and create a profile to cue podcast broadcasts onto the Audio Channel.',
+            });
+            return;
+          }
+          const chId =
+            payload.channelId ||
+            socket.data.broadcasterChannelId ||
+            socket.data.activeChannelId ||
+            defaultChannelId;
+          const ch = channels.get(chId);
+          if (!ch) return;
+          if (ch.broadcasterId && ch.broadcasterId !== socket.id) return;
+
+          const catalogEp = payload.episodeId
+            ? podcastEpisodes.find(item => item.id === payload.episodeId)
+            : undefined;
+
+          let cuedAudio: BroadcastChannelRecord['cuedAudio'] = null;
+          let labelTitle = '';
+          let labelShow = '';
+
+          if (catalogEp) {
+            if (!catalogEp.audioUrl) {
+              socket.emit('serverError', {
+                message: 'That episode does not have a playable audio stream URL yet.',
+              });
+              return;
+            }
+            cuedAudio = {
+              id: catalogEp.id,
+              title: catalogEp.title.slice(0, 140),
+              showName: catalogEp.showName.slice(0, 80),
+              host: catalogEp.host.slice(0, 60),
+              audioUrl: catalogEp.audioUrl,
+              coverUrl: catalogEp.coverUrl,
+              durationSeconds: Math.max(0, Number(catalogEp.durationSeconds) || 0),
+              topic: catalogEp.topic,
+              cuedBy: String(socket.data.username || 'Host').slice(0, 40),
+              cuedAt: new Date().toISOString(),
+            };
+            labelTitle = catalogEp.title;
+            labelShow = `${catalogEp.showName} #${catalogEp.episodeNumber}`;
+          } else if (payload.episode?.audioUrl && payload.episode?.title) {
+            const rawAudio = String(payload.episode.audioUrl).trim();
+            const safeAudio = rawAudio.startsWith('/api/media/')
+              ? rawAudio
+              : sanitizeHttpUrl(rawAudio);
+            if (!safeAudio) {
+              socket.emit('serverError', {
+                message: 'Podcast episode audio URL must be a valid public HTTP/HTTPS stream.',
+              });
+              return;
+            }
+            const safeCover = payload.episode.coverUrl
+              ? sanitizeHttpUrl(payload.episode.coverUrl)
+              : undefined;
+            const showName = String(payload.episode.showName || 'Podcast Channel').trim().slice(0, 80);
+            const title = String(payload.episode.title).trim().slice(0, 140);
+            cuedAudio = {
+              id: String(payload.episode.id || `cue-${Date.now().toString(36)}`).slice(0, 120),
+              title,
+              showName,
+              host: String(payload.episode.host || showName).trim().slice(0, 60),
+              audioUrl: safeAudio,
+              coverUrl: safeCover,
+              durationSeconds: Math.max(0, Number(payload.episode.durationSeconds) || 0),
+              topic: String(payload.episode.topic || '#Podcasts').trim().slice(0, 32),
+              cuedBy: String(socket.data.username || 'Host').slice(0, 40),
+              cuedAt: new Date().toISOString(),
+            };
+            labelTitle = title;
+            labelShow = showName;
+          } else {
+            return;
+          }
+
+          ch.cuedAudio = cuedAudio;
+          ch.topic = cuedAudio.topic || '#Podcasts';
+          ch.scene = `Audio Channel: ${labelShow}`;
+          ch.lowerThird = {
+            enabled: true,
+            text: `Audio Broadcast: ${labelTitle} (${cuedAudio.host})`,
+          };
+
+          if (ch.slotType === 'custom') persistChannels();
+
+          const sysMsg: ChatMessage = {
+            id: `podcue-${Date.now()}`,
+            channelId: ch.id,
+            senderId: 'system',
+            senderProfileId: 'system',
+            senderAvatarColor: '#f59e0b',
+            username: 'SYSTEM',
+            text: `Audio Channel cued: "${labelTitle}" (${labelShow}). Switch to Audio Channel to listen.`,
+            type: 'system',
+            timestamp: new Date().toISOString(),
+          };
+          ch.chatHistory.push(sysMsg);
+          if (ch.chatHistory.length > 50) ch.chatHistory.shift();
+
+          broadcastChannelsSync(io);
+          io.emit('channel:updated', serializeChannel(ch));
+          io.to(`channel:${ch.id}`).emit('newMessage', sysMsg);
+        }
+      )
+    );
+
+    socket.on(
+      'channel:clear-cued-audio',
+      safeHandler(async ({ channelId }: { channelId?: string } = {}) => {
         if (!hasCreatorProfile()) {
           socket.emit('auth:required', {
             requestedRole: 'broadcaster',
-            message: 'Log in and create a profile to cue podcast episodes onto a broadcast channel.',
+            message: 'Log in with a creator profile to clear the cued Audio Channel broadcast.',
           });
           return;
         }
-        const ep = podcastEpisodes.find(item => item.id === episodeId);
-        if (!ep) return;
         const chId =
           channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
         const ch = channels.get(chId);
-        if (!ch) return;
+        if (!ch || !ch.cuedAudio) return;
         if (ch.broadcasterId && ch.broadcasterId !== socket.id) return;
 
-        ch.topic = ep.topic;
-        ch.scene = `Audio Channel: ${ep.showName} #${ep.episodeNumber}`;
-        ch.lowerThird = {
-          enabled: true,
-          text: `Podcast Replay: ${ep.title} (${ep.host})`,
-        };
-
+        ch.cuedAudio = null;
+        if (!ch.isLive) {
+          ch.scene = 'Video Channel: Main Cam';
+          ch.lowerThird = { enabled: false, text: `${ch.name} — Live Broadcast` };
+        }
         if (ch.slotType === 'custom') persistChannels();
-
-        const sysMsg: ChatMessage = {
-          id: `podcue-${Date.now()}`,
-          channelId: ch.id,
-          senderId: 'system',
-          senderProfileId: 'system',
-          senderAvatarColor: '#6366f1',
-          username: 'SYSTEM',
-          text: `Audio Channel cued: "${ep.title}" (${ep.showName} #${ep.episodeNumber}).`,
-          type: 'system',
-          timestamp: new Date().toISOString(),
-        };
-        ch.chatHistory.push(sysMsg);
-        if (ch.chatHistory.length > 50) ch.chatHistory.shift();
 
         broadcastChannelsSync(io);
         io.emit('channel:updated', serializeChannel(ch));
-        io.to(`channel:${ch.id}`).emit('newMessage', sysMsg);
+      })
+    );
+
+    let lastStingerTriggeredAt = 0;
+    socket.on(
+      'channel:trigger-stinger',
+      safeHandler(async ({ channelId, cueId }: { channelId?: string; cueId?: string } = {}) => {
+        if (!hasCreatorProfile()) {
+          socket.emit('auth:required', {
+            requestedRole: 'broadcaster',
+            message: 'Sign in with a creator profile to merge audio cues into the main stream feed.',
+          });
+          return;
+        }
+        const cleanCueId = typeof cueId === 'string' ? cueId.trim() : '';
+        const preset = AUDIO_CUE_PRESET_MAP[cleanCueId];
+        if (!preset) {
+          socket.emit('serverError', {
+            message: 'Unknown broadcast audio cue selected.',
+            code: 'INVALID_AUDIO_CUE',
+          });
+          return;
+        }
+        const now = Date.now();
+        if (now - lastStingerTriggeredAt < 1200) {
+          return;
+        }
+        const chId =
+          channelId ||
+          socket.data.broadcasterChannelId ||
+          socket.data.activeChannelId ||
+          defaultChannelId;
+        const ch = channels.get(chId);
+        if (!ch) return;
+        if (ch.broadcasterId && ch.broadcasterId !== socket.id) {
+          socket.emit('serverError', {
+            message: 'Only the active broadcaster can merge sound cues onto this live feed.',
+            code: 'NOT_BROADCASTER',
+          });
+          return;
+        }
+        lastStingerTriggeredAt = now;
+        const cueEvent = {
+          id: `stinger-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          channelId: ch.id,
+          cueId: preset.id,
+          label: preset.label,
+          category: preset.category,
+          durationSec: preset.durationSec,
+          triggeredBy: String(socket.data.username || 'Host').slice(0, 40),
+          triggeredAt: new Date(now).toISOString(),
+        };
+        io.to(`channel:${ch.id}`).emit('channel:stinger-fired', cueEvent);
       })
     );
 
@@ -863,10 +1084,29 @@ export function registerSocketHandlers(io: Server) {
           const ch = channels.get(targetChannelId);
           if (!ch) return;
 
+          const actorKey = getVoterKeyForSocket(socket);
           const isBroadcaster = senderRole === 'broadcaster' || ch.broadcasterId === socket.id;
           const hostLabel = ch.hostName || socket.data.username || 'Host';
           const authorName = isBroadcaster ? `${hostLabel} (Host)` : socket.data.username;
           const type: 'broadcaster' | 'viewer' = isBroadcaster ? 'broadcaster' : 'viewer';
+
+          const modCheck = checkInboundChatModeration({
+            io,
+            socket,
+            channelId: ch.id,
+            actorKey,
+            username: authorName,
+            text: cleanText,
+            isAdmin: isSocketAdmin(),
+            isBot: false,
+          });
+          if (!modCheck.allowed) {
+            socket.emit('serverError', {
+              message: modCheck.reason || 'Message blocked by room moderation.',
+              code: 'MODERATION_BLOCKED',
+            });
+            return;
+          }
 
           const messageData: ChatMessage = {
             id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -879,14 +1119,63 @@ export function registerSocketHandlers(io: Server) {
             type,
             timestamp: new Date().toISOString(),
             replyTo: replyTo || null,
+            isBot: false,
           };
 
           ch.chatHistory.push(messageData);
           if (ch.chatHistory.length > 50) ch.chatHistory.shift();
 
           io.to(`channel:${ch.id}`).emit('newMessage', messageData);
-          recordChatMessageTimestamp();
+          socket.emit('chat:moderation-state', getUserModerationState(actorKey, ch.id));
+          recordChatMessageTimestamp(false);
           broadcastAnalyticsUpdate(io);
+          onHumanChatMessage({
+            io,
+            socket,
+            channelId: ch.id,
+            actorKey,
+            username: authorName,
+            text: cleanText,
+            isBot: false,
+          });
+        }
+      )
+    );
+
+    socket.on(
+      'ui:friction',
+      safeHandler(
+        async (payload: {
+          channelId?: string;
+          screen?: string;
+          intent?: string;
+          dropOffStep?: string;
+          resolution?: string;
+          triggerType?: 'failed_tap' | 'abandoned_setup' | 'rage_click' | 'help_query' | 'stream_error';
+        } = {}) => {
+          const targetId =
+            payload.channelId && channels.has(payload.channelId)
+              ? payload.channelId
+              : socket.data.activeChannelId || defaultChannelId;
+          const validTypes = [
+            'failed_tap',
+            'abandoned_setup',
+            'rage_click',
+            'help_query',
+            'stream_error',
+          ] as const;
+          const triggerType = validTypes.includes(payload.triggerType as any)
+            ? (payload.triggerType as (typeof validTypes)[number])
+            : 'failed_tap';
+          triggerUxTipAndLog({
+            socket,
+            channelId: targetId,
+            screen: String(payload.screen || 'stage').slice(0, 60),
+            intent: String(payload.intent || 'navigation').slice(0, 80),
+            dropOffStep: String(payload.dropOffStep || 'unknown').slice(0, 80),
+            resolution: String(payload.resolution || 'inline_tip_shown').slice(0, 140),
+            triggerType,
+          });
         }
       )
     );
@@ -975,23 +1264,40 @@ export function registerSocketHandlers(io: Server) {
             });
             return;
           }
-          if (!question || !Array.isArray(options) || options.length < 2) return;
+          const cleanQuestion = String(question || '').trim().slice(0, 160);
+          const cleanOptions = Array.isArray(options)
+            ? Array.from(
+                new Set(
+                  options
+                    .map(opt => String(opt || '').trim().slice(0, 80))
+                    .filter(Boolean)
+                )
+              ).slice(0, 6)
+            : [];
+          if (!cleanQuestion || cleanOptions.length < 2) {
+            socket.emit('serverError', {
+              message: 'Enter a poll question and at least 2 distinct options.',
+            });
+            return;
+          }
           const targetId =
             channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
           const ch = channels.get(targetId);
-          const canManagePoll =
-            ch &&
-            (ch.broadcasterId === socket.id ||
-              (!ch.broadcasterId &&
-                (ch.hostProfileId === socket.data.userId || ch.slotType === 'main' || isSocketAdmin())) ||
-              isSocketAdmin());
-          if (ch && canManagePoll) {
+          if (ch && canManageChannelEngagement(ch)) {
+            ch.pollVoters.clear();
             ch.activePoll = {
-              question: String(question).trim().slice(0, 140),
-              options: options.slice(0, 6).map(opt => ({ text: String(opt).trim().slice(0, 80), votes: 0 })),
+              id: `poll-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              question: cleanQuestion,
+              options: cleanOptions.map(text => ({ text, votes: 0 })),
               totalVotes: 0,
+              createdAt: new Date().toISOString(),
+              createdBy: socket.data.username || ch.hostName || 'Host',
             };
-            io.to(`channel:${ch.id}`).emit('newPoll', ch.activePoll);
+            io.to(`channel:${ch.id}`).emit('newPoll', {
+              channelId: ch.id,
+              poll: ch.activePoll,
+            });
+            io.emit('channel:updated', serializeChannel(ch));
             const sysMsg: ChatMessage = {
               id: `poll-${Date.now()}`,
               channelId: ch.id,
@@ -1006,6 +1312,7 @@ export function registerSocketHandlers(io: Server) {
             ch.chatHistory.push(sysMsg);
             if (ch.chatHistory.length > 50) ch.chatHistory.shift();
             io.to(`channel:${ch.id}`).emit('newMessage', sysMsg);
+            onPollCreated(io, ch.id);
           }
         }
       )
@@ -1017,15 +1324,43 @@ export function registerSocketHandlers(io: Server) {
         const targetId = channelId || socket.data.activeChannelId || defaultChannelId;
         const ch = channels.get(targetId);
         if (
-          ch?.activePoll &&
-          typeof optionIndex === 'number' &&
-          optionIndex >= 0 &&
-          optionIndex < ch.activePoll.options.length
+          !ch?.activePoll ||
+          typeof optionIndex !== 'number' ||
+          !Number.isInteger(optionIndex) ||
+          optionIndex < 0 ||
+          optionIndex >= ch.activePoll.options.length
         ) {
-          ch.activePoll.options[optionIndex].votes++;
-          ch.activePoll.totalVotes++;
-          io.to(`channel:${ch.id}`).emit('updateVotes', ch.activePoll);
+          return;
         }
+        const voterKey = getVoterKeyForSocket(socket);
+        const previousIndex = ch.pollVoters.get(voterKey);
+        if (previousIndex === optionIndex) {
+          socket.emit('poll:voted', {
+            channelId: ch.id,
+            pollId: ch.activePoll.id,
+            optionIndex,
+          });
+          return;
+        }
+        if (typeof previousIndex === 'number' && ch.activePoll.options[previousIndex]) {
+          ch.activePoll.options[previousIndex].votes = Math.max(
+            0,
+            ch.activePoll.options[previousIndex].votes - 1
+          );
+        }
+        ch.pollVoters.set(voterKey, optionIndex);
+        ch.activePoll.options[optionIndex].votes += 1;
+        ch.activePoll.totalVotes = ch.activePoll.options.reduce((sum, opt) => sum + opt.votes, 0);
+
+        io.to(`channel:${ch.id}`).emit('updateVotes', {
+          channelId: ch.id,
+          poll: ch.activePoll,
+        });
+        socket.emit('poll:voted', {
+          channelId: ch.id,
+          pollId: ch.activePoll.id,
+          optionIndex,
+        });
       })
     );
 
@@ -1042,15 +1377,15 @@ export function registerSocketHandlers(io: Server) {
         const targetId =
           channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
         const ch = channels.get(targetId);
-        const canClosePoll =
-          ch &&
-          (ch.broadcasterId === socket.id ||
-            (!ch.broadcasterId &&
-              (ch.hostProfileId === socket.data.userId || ch.slotType === 'main' || isSocketAdmin())) ||
-            isSocketAdmin());
-        if (ch && canClosePoll) {
+        if (ch && ch.activePoll && canManageChannelEngagement(ch)) {
+          const finalPoll = ch.activePoll;
           ch.activePoll = null;
-          io.to(`channel:${ch.id}`).emit('pollClosed', { channelId: ch.id });
+          ch.pollVoters.clear();
+          io.to(`channel:${ch.id}`).emit('pollClosed', {
+            channelId: ch.id,
+            finalPoll,
+          });
+          io.emit('channel:updated', serializeChannel(ch));
           const sysMsg: ChatMessage = {
             id: `poll-end-${Date.now()}`,
             channelId: ch.id,
@@ -1058,7 +1393,7 @@ export function registerSocketHandlers(io: Server) {
             senderProfileId: 'system',
             senderAvatarColor: '#6366f1',
             username: 'SYSTEM',
-            text: 'The poll has been closed.',
+            text: `Poll closed: "${finalPoll.question}" (${finalPoll.totalVotes} total votes).`,
             type: 'system',
             timestamp: new Date().toISOString(),
           };
@@ -1067,6 +1402,214 @@ export function registerSocketHandlers(io: Server) {
           io.to(`channel:${ch.id}`).emit('newMessage', sysMsg);
         }
       })
+    );
+
+    // Live Q&A Question Submission, Upvoting & Moderation
+    socket.on(
+      'qa:submit',
+      safeHandler(
+        async ({
+          text,
+          anonymous,
+          channelId,
+          clientId,
+        }: {
+          text?: string;
+          anonymous?: boolean;
+          channelId?: string;
+          clientId?: string;
+        } = {}) => {
+          const cleanText = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+          if (cleanText.length < 5) {
+            socket.emit('serverError', {
+              message: 'Please enter a question with at least 5 characters.',
+            });
+            return;
+          }
+          const targetId =
+            channelId && channels.has(channelId)
+              ? channelId
+              : socket.data.activeChannelId || defaultChannelId;
+          const ch = channels.get(targetId);
+          if (!ch) return;
+
+          const safeClientId =
+            typeof clientId === 'string' && /^qa-[a-zA-Z0-9_-]{6,64}$/.test(clientId.trim())
+              ? clientId.trim()
+              : `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+          // Idempotent guard against duplicate retries
+          if (ch.qaQuestions.some(q => q.id === safeClientId)) {
+            return;
+          }
+
+          const now = Date.now();
+          const lastSubmit = Number(socket.data.lastQaSubmitAt || 0);
+          if (!hasCreatorProfile() && now - lastSubmit < 5000) {
+            const waitSec = Math.max(1, Math.ceil((5000 - (now - lastSubmit)) / 1000));
+            socket.emit('serverError', {
+              message: `Please wait ${waitSec}s before submitting another question.`,
+            });
+            return;
+          }
+          socket.data.lastQaSubmitAt = now;
+
+          const isAnon = Boolean(anonymous);
+          const voterKey = getVoterKeyForSocket(socket);
+          const record: QAQuestionRecord = {
+            id: safeClientId,
+            channelId: ch.id,
+            authorId: socket.id,
+            authorProfileId: isAnon ? 'anonymous' : socket.data.userId || socket.id,
+            authorName: isAnon ? 'Anonymous' : socket.data.username || 'Viewer',
+            authorAvatarColor: isAnon ? '#475569' : socket.data.avatarColor || '#64748b',
+            anonymous: isAnon,
+            text: cleanText,
+            upvotes: 1,
+            status: 'open',
+            pinned: false,
+            createdAt: new Date(now).toISOString(),
+            answeredAt: null,
+            answeredBy: null,
+            upvoterKeys: new Set([voterKey]),
+          };
+
+          ch.qaQuestions.unshift(record);
+          if (ch.qaQuestions.length > 100) {
+            const evictIdx = [...ch.qaQuestions]
+              .reverse()
+              .findIndex(q => !q.pinned && q.status === 'answered');
+            if (evictIdx !== -1) {
+              ch.qaQuestions.splice(ch.qaQuestions.length - 1 - evictIdx, 1);
+            } else {
+              const fallbackIdx = [...ch.qaQuestions].reverse().findIndex(q => !q.pinned);
+              if (fallbackIdx !== -1) {
+                ch.qaQuestions.splice(ch.qaQuestions.length - 1 - fallbackIdx, 1);
+              }
+            }
+          }
+
+          io.to(`channel:${ch.id}`).emit('qa:created', {
+            channelId: ch.id,
+            question: serializeQAQuestion(record),
+          });
+          socket.emit('qa:upvote-state', {
+            channelId: ch.id,
+            questionId: record.id,
+            upvoted: true,
+          });
+        }
+      )
+    );
+
+    socket.on(
+      'qa:upvote',
+      safeHandler(async ({ questionId, channelId }: { questionId?: string; channelId?: string } = {}) => {
+        if (!questionId) return;
+        const targetId = channelId || socket.data.activeChannelId || defaultChannelId;
+        const ch = channels.get(targetId);
+        if (!ch) return;
+        const q = ch.qaQuestions.find(item => item.id === questionId);
+        if (!q) return;
+
+        const voterKey = getVoterKeyForSocket(socket);
+        let upvoted: boolean;
+        if (q.upvoterKeys.has(voterKey)) {
+          q.upvoterKeys.delete(voterKey);
+          upvoted = false;
+        } else {
+          q.upvoterKeys.add(voterKey);
+          upvoted = true;
+        }
+        q.upvotes = q.upvoterKeys.size;
+
+        io.to(`channel:${ch.id}`).emit('qa:updated', {
+          channelId: ch.id,
+          question: serializeQAQuestion(q),
+        });
+        socket.emit('qa:upvote-state', {
+          channelId: ch.id,
+          questionId: q.id,
+          upvoted,
+        });
+      })
+    );
+
+    socket.on(
+      'qa:moderate',
+      safeHandler(
+        async ({
+          questionId,
+          action,
+          channelId,
+        }: { questionId?: string; action?: QAModerationAction; channelId?: string } = {}) => {
+          if (!questionId || !action) return;
+          const targetId =
+            channelId || socket.data.broadcasterChannelId || socket.data.activeChannelId || defaultChannelId;
+          const ch = channels.get(targetId);
+          if (!ch) return;
+          const idx = ch.qaQuestions.findIndex(item => item.id === questionId);
+          if (idx === -1) return;
+          const q = ch.qaQuestions[idx];
+
+          const isAuthor =
+            q.authorId === socket.id ||
+            (Boolean(socket.data.userId) && q.authorProfileId === socket.data.userId);
+          const canModerate = hasCreatorProfile() && canManageChannelEngagement(ch);
+
+          if (action === 'delete' && (canModerate || (isAuthor && q.status === 'open'))) {
+            ch.qaQuestions.splice(idx, 1);
+            io.to(`channel:${ch.id}`).emit('qa:deleted', {
+              channelId: ch.id,
+              questionId: q.id,
+            });
+            return;
+          }
+
+          if (!canModerate) {
+            socket.emit('serverError', {
+              message: 'Only the channel host or an admin can moderate Q&A questions.',
+            });
+            return;
+          }
+
+          if (action === 'pin') {
+            ch.qaQuestions.forEach(item => {
+              item.pinned = item.id === q.id;
+            });
+            q.status = 'open';
+            q.answeredAt = null;
+            q.answeredBy = null;
+            io.to(`channel:${ch.id}`).emit('qa:sync', {
+              channelId: ch.id,
+              questions: ch.qaQuestions.map(serializeQAQuestion),
+            });
+          } else if (action === 'unpin') {
+            q.pinned = false;
+            io.to(`channel:${ch.id}`).emit('qa:updated', {
+              channelId: ch.id,
+              question: serializeQAQuestion(q),
+            });
+          } else if (action === 'answer') {
+            q.status = 'answered';
+            q.pinned = false;
+            q.answeredAt = new Date().toISOString();
+            q.answeredBy = socket.data.username || ch.hostName || 'Host';
+            io.to(`channel:${ch.id}`).emit('qa:updated', {
+              channelId: ch.id,
+              question: serializeQAQuestion(q),
+            });
+          } else if (action === 'reopen') {
+            q.status = 'open';
+            q.answeredAt = null;
+            q.answeredBy = null;
+            io.to(`channel:${ch.id}`).emit('qa:updated', {
+              channelId: ch.id,
+              question: serializeQAQuestion(q),
+            });
+          }
+        }
+      )
     );
 
     socket.on(

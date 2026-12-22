@@ -20,10 +20,17 @@ import {
   validatePublicFetchUrl,
   verifyCookieMutationOrigin,
 } from '../security';
+import {
+  addPodcastChannel,
+  getPodcastChannels,
+  removePodcastChannel,
+  searchRealPodcasts,
+} from '../podcastChannels';
 
 const ALLOWED_MEDIA_MIME: Record<string, string> = {
   'audio/webm': 'webm',
   'video/webm': 'webm',
+  'video/mp4': 'mp4',
   'audio/ogg': 'ogg',
   'application/ogg': 'ogg',
   'audio/mpeg': 'mp3',
@@ -35,12 +42,33 @@ const ALLOWED_MEDIA_MIME: Record<string, string> = {
 };
 
 const MIME_BY_EXT: Record<string, string> = {
-  '.webm': 'audio/webm',
+  '.webm': 'video/webm',
+  '.mp4': 'video/mp4',
   '.ogg': 'audio/ogg',
   '.mp3': 'audio/mpeg',
   '.m4a': 'audio/mp4',
   '.wav': 'audio/wav',
 };
+
+const VALID_PODCAST_TOPICS = new Set<PodcastEpisode['topic']>([
+  '#Podcasts',
+  '#TechTalks',
+  '#LiveMusic',
+  '#Gaming',
+]);
+
+function normalizePodcastTopic(raw: unknown): PodcastEpisode['topic'] {
+  const value = String(raw || '#Podcasts').trim() as PodcastEpisode['topic'];
+  return VALID_PODCAST_TOPICS.has(value) ? value : '#Podcasts';
+}
+
+function safeDecodeSegment(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
 
 function parseDurationToSeconds(raw: string): number {
   const clean = raw.trim();
@@ -125,8 +153,8 @@ export function createPodcastsRouter(io: Server): Router {
     '/media/upload',
     requireCreatorProfile,
     express.raw({
-      type: ['audio/*', 'video/webm', 'application/ogg'],
-      limit: '25mb',
+      type: ['audio/*', 'video/webm', 'video/mp4', 'application/ogg'],
+      limit: '40mb',
     }),
     (req: Request, res: Response) => {
       const authUser = (req as any).authUser as UserAccount | undefined;
@@ -190,10 +218,17 @@ export function createPodcastsRouter(io: Server): Router {
     const range = req.headers.range;
 
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = Math.max(0, parseInt(parts[0], 10) || 0);
-      const end = parts[1] ? Math.min(stat.size - 1, parseInt(parts[1], 10)) : stat.size - 1;
-      if (start >= stat.size || end < start) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+        return;
+      }
+      const start = match[1] ? Math.max(0, parseInt(match[1], 10)) : Math.max(0, stat.size - parseInt(match[2] || '0', 10));
+      const end =
+        match[1] && match[2]
+          ? Math.min(stat.size - 1, parseInt(match[2], 10))
+          : stat.size - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= stat.size || end < start) {
         res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
         return;
       }
@@ -203,7 +238,12 @@ export function createPodcastsRouter(io: Server): Router {
         'Content-Length': end - start + 1,
         'Content-Type': contentType,
       });
-      fs.createReadStream(safePath, { start, end }).pipe(res);
+      const stream = fs.createReadStream(safePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
       return;
     }
 
@@ -212,7 +252,109 @@ export function createPodcastsRouter(io: Server): Router {
       'Accept-Ranges': 'bytes',
       'Content-Type': contentType,
     });
-    fs.createReadStream(safePath).pipe(res);
+    const stream = fs.createReadStream(safePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    stream.pipe(res);
+  });
+
+  // Real public RSS/Atom Podcast Channels & live directory search
+  router.get('/podcast-channels', async (req: Request, res: Response) => {
+    try {
+      const refresh = String(req.query?.refresh || '') === '1';
+      const items = await getPodcastChannels(refresh);
+      res.json({ channels: items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to load podcast channels.' });
+    }
+  });
+
+  router.get('/podcast-channels/search', async (req: Request, res: Response) => {
+    try {
+      const q = String(req.query?.q || '').trim();
+      if (q.length < 2) {
+        res.json({ results: [] });
+        return;
+      }
+      const results = await searchRealPodcasts(q);
+      res.json({ results });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Podcast directory search failed.' });
+    }
+  });
+
+  router.post('/podcast-channels', requireCreatorProfile, async (req: Request, res: Response) => {
+    try {
+      const feedUrl = String(req.body?.feedUrl || '').trim();
+      const topic = normalizePodcastTopic(req.body?.topic);
+      const channel = await addPodcastChannel({ feedUrl, topic });
+      res.status(201).json({ channel });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Unable to add podcast RSS channel.' });
+    }
+  });
+
+  router.delete('/podcast-channels/:id', requireCreatorProfile, (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim().slice(0, 64);
+    const removed = removePodcastChannel(id);
+    if (!removed) {
+      res.status(404).json({ error: 'Podcast channel not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  });
+
+  router.post('/podcast-channels/save-episode', requireCreatorProfile, (req: Request, res: Response) => {
+    const title = String(req.body?.title || '').trim().slice(0, 140);
+    const showName = String(req.body?.showName || 'Podcast Channel').trim().slice(0, 60);
+    const host = String(req.body?.host || showName).trim().slice(0, 60);
+    const audioUrl = sanitizeHttpUrl(req.body?.audioUrl);
+    if (!title || !audioUrl) {
+      res.status(400).json({ error: 'Episode title and valid public audio URL are required.' });
+      return;
+    }
+    const existing = podcastEpisodes.find(ep => ep.audioUrl === audioUrl);
+    if (existing) {
+      res.json({ episode: existing, alreadySaved: true });
+      return;
+    }
+    const topic = normalizePodcastTopic(req.body?.topic);
+    const coverUrl =
+      sanitizeHttpUrl(req.body?.coverUrl) || '/images/podcast_founders_desk_1796120451161.jpg';
+    const feedUrl = sanitizeHttpUrl(req.body?.feedUrl);
+    const publishedAt = String(req.body?.publishedAt || new Date().toISOString().split('T')[0]).slice(0, 20);
+    const summary = String(req.body?.summary || '').trim().slice(0, 320);
+    const durationSeconds = Math.max(10, Number(req.body?.durationSeconds) || 300);
+    const nextNumber =
+      podcastEpisodes.reduce((max, ep) => Math.max(max, ep.episodeNumber || 0), 0) + 1;
+
+    const savedEp = normalizePodcastEpisode({
+      id: `rss-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      episodeNumber: nextNumber,
+      showName,
+      title,
+      host,
+      guest: 'RSS Channel Episode',
+      topic,
+      publishedAt,
+      durationSeconds,
+      plays: 0,
+      likes: 0,
+      likedBy: [],
+      comments: [],
+      coverUrl,
+      summary: summary || `Saved from ${showName}.`,
+      chapters: [{ timeSec: 0, label: 'Start Episode' }],
+      transcriptExcerpt: summary.slice(0, 220) || `Streaming audio directly from ${showName}.`,
+      audioUrl,
+      sourceFeedUrl: feedUrl,
+    });
+    podcastEpisodes.unshift(savedEp);
+    persistPodcasts();
+    io.emit('podcasts:added', savedEp);
+    res.status(201).json({ episode: savedEp, alreadySaved: false });
   });
 
   router.get('/podcasts', (req: Request, res: Response) => {
@@ -285,9 +427,7 @@ export function createPodcastsRouter(io: Server): Router {
   // Import real public RSS/Atom podcast feeds
   router.post('/podcasts/import-rss', requireCreatorProfile, async (req: Request, res: Response) => {
     const feedUrl = String(req.body?.feedUrl || '').trim();
-    const topicRaw = String(req.body?.topic || '#Podcasts').trim();
-    const validTopics = new Set(['#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming']);
-    const topic = (validTopics.has(topicRaw) ? topicRaw : '#Podcasts') as PodcastEpisode['topic'];
+    const topic = normalizePodcastTopic(req.body?.topic);
     const limit = Math.min(10, Math.max(1, Number(req.body?.limit) || 5));
 
     if (!feedUrl) {
@@ -581,9 +721,7 @@ export function createPodcastsRouter(io: Server): Router {
     const showName = String(req.body?.showName || 'Creator Studio').trim().slice(0, 60);
     const guest = String(req.body?.guest || 'Solo Host').trim().slice(0, 60);
     const summary = String(req.body?.summary || '').trim().slice(0, 320);
-    const topicRaw = String(req.body?.topic || '#Podcasts').trim();
-    const validTopics = new Set(['#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming']);
-    const topic = (validTopics.has(topicRaw) ? topicRaw : '#Podcasts') as PodcastEpisode['topic'];
+    const topic = normalizePodcastTopic(req.body?.topic);
     const durationSecondsInput = Number(req.body?.durationSeconds);
     const durationSeconds =
       Number.isFinite(durationSecondsInput) && durationSecondsInput > 0
@@ -599,8 +737,8 @@ export function createPodcastsRouter(io: Server): Router {
     let safeAudioUrl: string | undefined;
     if (audioUrlInput) {
       if (audioUrlInput.startsWith('/api/media/')) {
-        const fname = audioUrlInput.slice('/api/media/'.length);
-        if (resolveConfinedMediaPath(MEDIA_DIR, decodeURIComponent(fname))) {
+        const decoded = safeDecodeSegment(audioUrlInput.slice('/api/media/'.length));
+        if (decoded && resolveConfinedMediaPath(MEDIA_DIR, decoded)) {
           safeAudioUrl = audioUrlInput;
         }
       } else {

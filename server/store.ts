@@ -8,10 +8,14 @@ import type {
   BroadcastChannelState,
   BroadcastSession,
   ChannelGuest,
-  LinkedGoogleChatSpace,
+  ChatMessage,
+  InviteRecord,
+  InviteSummary,
   PodcastEpisode,
   PodcastPlaylist,
   PublicUserProfile,
+  QAQuestion,
+  QAQuestionRecord,
   UserAccount,
 } from './types';
 import {
@@ -32,11 +36,16 @@ const PODCASTS_FILE = path.join(DATA_DIR, 'podcasts.json');
 const PLAYLISTS_FILE = path.join(DATA_DIR, 'playlists.json');
 const CHANNELS_FILE = path.join(DATA_DIR, 'channels.json');
 const BROADCAST_SESSIONS_FILE = path.join(DATA_DIR, 'broadcast-sessions.json');
+const INVITES_FILE = path.join(DATA_DIR, 'invites.json');
 
 export const usersByEmail = new Map<string, UserAccount>();
 export const usersById = new Map<string, UserAccount>();
 export const sessionsByToken = new Map<string, AuthSession>();
 export const channels = new Map<string, BroadcastChannelRecord>();
+export const invitesByCode = new Map<
+  string,
+  InviteRecord & { seenClickActors: string[]; seenJoinActors: string[] }
+>();
 
 export let podcastEpisodes: PodcastEpisode[] = [];
 export let podcastPlaylists: PodcastPlaylist[] = [];
@@ -69,29 +78,16 @@ function writeJsonAtomic(filePath: string, payload: unknown) {
   }
 }
 
-const GOOGLE_CHAT_SPACE_NAME_RE = /^spaces\/[a-zA-Z0-9_-]{1,128}$/;
-
-export function sanitizeGoogleChatSpace(raw: unknown): LinkedGoogleChatSpace | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as { name?: unknown; displayName?: unknown };
-  const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
-  if (!GOOGLE_CHAT_SPACE_NAME_RE.test(name)) return null;
-  const rawDisplay = typeof candidate.displayName === 'string' ? candidate.displayName.trim() : '';
-  const displayName = (rawDisplay || name).slice(0, 128);
-  return { name, displayName };
-}
-
 export function createChannelRecord(
   id: string,
   name: string,
   topic: string,
   hostName = '',
-  slotType: 'main' | 'custom' = 'custom',
+  slotType: 'main' | 'podcast' | 'custom' = 'custom',
   hostProfileId: string | null = null,
   themeColor = '#f59e0b',
   scene = 'Video Channel: Main Cam',
-  lowerThird?: { enabled: boolean; text: string },
-  googleChatSpace: LinkedGoogleChatSpace | null = null
+  lowerThird?: { enabled: boolean; text: string }
 ): BroadcastChannelRecord {
   return {
     id,
@@ -106,6 +102,7 @@ export function createChannelRecord(
     scene,
     lowerThird: lowerThird || { enabled: false, text: `${name} — Live Broadcast` },
     audioChannels: { hostMic: 80, micMuted: false },
+    cuedAudio: null,
     themeColor,
     viewerIds: new Set<string>(),
     peakViewers: 0,
@@ -114,7 +111,27 @@ export function createChannelRecord(
     chatHistory: [],
     pinnedMessage: null,
     activePoll: null,
-    googleChatSpace: sanitizeGoogleChatSpace(googleChatSpace),
+    pollVoters: new Map<string, number>(),
+    qaQuestions: [],
+  };
+}
+
+export function serializeQAQuestion(q: QAQuestionRecord): QAQuestion {
+  return {
+    id: q.id,
+    channelId: q.channelId,
+    authorId: q.authorId,
+    authorProfileId: q.authorProfileId,
+    authorName: q.authorName,
+    authorAvatarColor: q.authorAvatarColor,
+    anonymous: q.anonymous,
+    text: q.text,
+    upvotes: q.upvoterKeys.size,
+    status: q.status,
+    pinned: q.pinned,
+    createdAt: q.createdAt,
+    answeredAt: q.answeredAt || null,
+    answeredBy: q.answeredBy || null,
   };
 }
 
@@ -168,42 +185,36 @@ export function normalizePodcastEpisode(ep: any): PodcastEpisode {
 export function loadAllStoredData() {
   ensureDataDirs();
 
-  // Channels (always include 1 neutral Main Channel + real saved dynamic channels, zero mock channels)
+  // Always include 1 neutral Main Channel + real saved creator channels
   channels.set('main-stage', createChannelRecord('main-stage', 'Main Channel', 'General', '', 'main', null));
+
   try {
     if (fs.existsSync(CHANNELS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8'));
       if (Array.isArray(parsed)) {
         parsed.forEach((ch: any) => {
-          if (ch && ch.id === 'main-stage') {
-            const main = channels.get('main-stage');
-            if (main && ch.googleChatSpace) {
-              main.googleChatSpace = sanitizeGoogleChatSpace(ch.googleChatSpace);
-            }
-            return;
-          }
-          if (ch && ch.id && ch.name) {
-            channels.set(
-              String(ch.id),
-              createChannelRecord(
-                String(ch.id),
-                String(ch.name).slice(0, 60),
-                String(ch.topic || '#Podcasts').slice(0, 40),
-                String(ch.hostName || '').slice(0, 40),
-                'custom',
-                ch.hostProfileId ? String(ch.hostProfileId) : null,
-                /^#[0-9a-fA-F]{6}$/.test(String(ch.themeColor || '')) ? ch.themeColor : '#f59e0b',
-                String(ch.scene || 'Video Channel: Main Cam').slice(0, 80),
-                ch.lowerThird && typeof ch.lowerThird === 'object'
-                  ? {
-                      enabled: Boolean(ch.lowerThird.enabled),
-                      text: String(ch.lowerThird.text || '').slice(0, 120),
-                    }
-                  : undefined,
-                sanitizeGoogleChatSpace(ch.googleChatSpace)
-              )
-            );
-          }
+          if (!ch || !ch.id || !ch.name) return;
+          const id = String(ch.id);
+          if (id === 'main-stage' || id === 'podcast-ch-1' || id === 'podcast-ch-2') return;
+          channels.set(
+            id,
+            createChannelRecord(
+              id,
+              String(ch.name).slice(0, 60),
+              String(ch.topic || '#Podcasts').slice(0, 40),
+              String(ch.hostName || '').slice(0, 40),
+              'custom',
+              ch.hostProfileId ? String(ch.hostProfileId) : null,
+              /^#[0-9a-fA-F]{6}$/.test(String(ch.themeColor || '')) ? ch.themeColor : '#f59e0b',
+              String(ch.scene || 'Video Channel: Main Cam').slice(0, 80),
+              ch.lowerThird && typeof ch.lowerThird === 'object'
+                ? {
+                    enabled: Boolean(ch.lowerThird.enabled),
+                    text: String(ch.lowerThird.text || '').slice(0, 120),
+                  }
+                : undefined
+            )
+          );
         });
       }
     }
@@ -211,12 +222,18 @@ export function loadAllStoredData() {
     console.warn('Could not load stored channels:', err);
   }
 
-  // Podcasts (starts empty unless real episodes were published, recorded, or imported)
+  // Podcasts (real saved/imported episodes only — strip any legacy mock ep-live-* items)
   try {
     if (fs.existsSync(PODCASTS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(PODCASTS_FILE, 'utf8'));
       if (Array.isArray(parsed)) {
-        podcastEpisodes = parsed.map(normalizePodcastEpisode);
+        const cleaned = parsed.filter(
+          (ep: any) => ep && typeof ep.id === 'string' && !ep.id.startsWith('ep-live-')
+        );
+        podcastEpisodes = cleaned.map(normalizePodcastEpisode);
+        if (cleaned.length !== parsed.length) {
+          persistPodcasts();
+        }
       }
     }
   } catch (err) {
@@ -245,6 +262,36 @@ export function loadAllStoredData() {
     }
   } catch (err) {
     console.warn('Could not load stored broadcast sessions:', err);
+  }
+
+  // Referral / Invite Records
+  try {
+    if (fs.existsSync(INVITES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(INVITES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.code === 'string' && typeof item.channelId === 'string') {
+            invitesByCode.set(item.code, {
+              code: item.code.slice(0, 32),
+              channelId: item.channelId.slice(0, 64),
+              inviterName: String(item.inviterName || 'Host').slice(0, 40),
+              customTagline: String(item.customTagline || '').slice(0, 120),
+              clicks: Math.max(0, Number(item.clicks) || 0),
+              joins: Math.max(0, Number(item.joins) || 0),
+              createdAt: String(item.createdAt || new Date().toISOString()),
+              seenClickActors: Array.isArray(item.seenClickActors)
+                ? item.seenClickActors.map(String).slice(-500)
+                : [],
+              seenJoinActors: Array.isArray(item.seenJoinActors)
+                ? item.seenJoinActors.map(String).slice(-500)
+                : [],
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load stored invites:', err);
   }
 }
 
@@ -343,7 +390,7 @@ export async function resolveAuthenticatedUserAsync(token?: string | null): Prom
 export function persistChannels() {
   try {
     const serialized = Array.from(channels.values())
-      .filter(ch => ch.slotType === 'custom' || (ch.id === 'main-stage' && Boolean(ch.googleChatSpace)))
+      .filter(ch => ch.slotType === 'custom')
       .map(ch => ({
         id: ch.id,
         name: ch.name,
@@ -353,7 +400,6 @@ export function persistChannels() {
         themeColor: ch.themeColor,
         scene: ch.scene,
         lowerThird: ch.lowerThird,
-        googleChatSpace: ch.googleChatSpace || null,
       }));
     writeJsonAtomic(CHANNELS_FILE, serialized);
   } catch (err) {
@@ -385,6 +431,140 @@ export function persistBroadcastSessions() {
   }
 }
 
+export function persistInvites() {
+  try {
+    const items = Array.from(invitesByCode.values()).slice(-500);
+    writeJsonAtomic(INVITES_FILE, items);
+  } catch (err) {
+    console.warn('Could not persist invites:', err);
+  }
+}
+
+export function createOrUpdateInvite(params: {
+  channelId: string;
+  actorId: string;
+  inviterName: string;
+  customTagline?: string;
+}): InviteRecord {
+  const safeChannelId = params.channelId.trim().slice(0, 64);
+  const safeName = (params.inviterName || 'Host').trim().slice(0, 40) || 'Host';
+  const safeTagline = String(params.customTagline || '').trim().slice(0, 120);
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${params.actorId}:${safeChannelId}`)
+    .digest('base64url')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 10)
+    .toLowerCase();
+  const code = `inv${digest || 'studio01'}`;
+
+  const existing = invitesByCode.get(code);
+  if (existing) {
+    existing.inviterName = safeName;
+    if (safeTagline) existing.customTagline = safeTagline;
+    persistInvites();
+    return {
+      code: existing.code,
+      channelId: existing.channelId,
+      inviterName: existing.inviterName,
+      customTagline: existing.customTagline,
+      clicks: existing.clicks,
+      joins: existing.joins,
+      createdAt: existing.createdAt,
+    };
+  }
+
+  const created = {
+    code,
+    channelId: safeChannelId,
+    inviterName: safeName,
+    customTagline: safeTagline,
+    clicks: 0,
+    joins: 0,
+    createdAt: new Date().toISOString(),
+    seenClickActors: [] as string[],
+    seenJoinActors: [] as string[],
+  };
+  invitesByCode.set(code, created);
+  persistInvites();
+  return {
+    code: created.code,
+    channelId: created.channelId,
+    inviterName: created.inviterName,
+    customTagline: created.customTagline,
+    clicks: created.clicks,
+    joins: created.joins,
+    createdAt: created.createdAt,
+  };
+}
+
+export function trackInviteVisit(params: {
+  code: string;
+  channelId?: string;
+  actorKey: string;
+  event: 'click' | 'join';
+}): InviteRecord | null {
+  const cleanCode = params.code.trim().toLowerCase().slice(0, 32);
+  if (!/^[a-z0-9_-]{3,32}$/.test(cleanCode)) return null;
+  let rec = invitesByCode.get(cleanCode);
+  if (!rec) {
+    const chId = (params.channelId || 'main-stage').trim().slice(0, 64);
+    if (!channels.has(chId)) return null;
+    rec = {
+      code: cleanCode,
+      channelId: chId,
+      inviterName: 'Studio Member',
+      customTagline: '',
+      clicks: 0,
+      joins: 0,
+      createdAt: new Date().toISOString(),
+      seenClickActors: [],
+      seenJoinActors: [],
+    };
+    invitesByCode.set(cleanCode, rec);
+  }
+  const actor = params.actorKey.trim().slice(0, 80) || 'anon';
+  let changed = false;
+  if (!rec.seenClickActors.includes(actor)) {
+    rec.seenClickActors.push(actor);
+    if (rec.seenClickActors.length > 500) rec.seenClickActors.shift();
+    rec.clicks += 1;
+    changed = true;
+  }
+  if (params.event === 'join' && !rec.seenJoinActors.includes(actor)) {
+    rec.seenJoinActors.push(actor);
+    if (rec.seenJoinActors.length > 500) rec.seenJoinActors.shift();
+    rec.joins += 1;
+    changed = true;
+  }
+  if (changed) persistInvites();
+  return {
+    code: rec.code,
+    channelId: rec.channelId,
+    inviterName: rec.inviterName,
+    customTagline: rec.customTagline,
+    clicks: rec.clicks,
+    joins: rec.joins,
+    createdAt: rec.createdAt,
+  };
+}
+
+export function getInviteSummary(channelId?: string): InviteSummary {
+  let totalClicks = 0;
+  let totalJoins = 0;
+  let channelClicks = 0;
+  let channelJoins = 0;
+  for (const rec of invitesByCode.values()) {
+    totalClicks += rec.clicks;
+    totalJoins += rec.joins;
+    if (channelId && rec.channelId === channelId) {
+      channelClicks += rec.clicks;
+      channelJoins += rec.joins;
+    }
+  }
+  return { totalClicks, totalJoins, channelClicks, channelJoins };
+}
+
 export function recordCompletedBroadcastSession(session: BroadcastSession) {
   broadcastSessions.unshift(session);
   if (broadcastSessions.length > 100) {
@@ -407,13 +587,13 @@ export function serializeChannel(ch: BroadcastChannelRecord): BroadcastChannelSt
     scene: ch.scene,
     lowerThird: ch.lowerThird,
     audioChannels: ch.audioChannels,
+    cuedAudio: ch.cuedAudio || null,
     themeColor: ch.themeColor,
     viewerCount: ch.viewerIds.size,
     guests: Array.from(ch.guests.values()),
     reactionCount: ch.reactionCount,
     pinnedMessage: ch.pinnedMessage,
     activePoll: ch.activePoll,
-    googleChatSpace: ch.googleChatSpace || null,
   };
 }
 

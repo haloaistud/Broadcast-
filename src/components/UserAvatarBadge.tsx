@@ -39,6 +39,7 @@ export const UserAvatarBadge: React.FC<UserAvatarBadgeProps> = ({
     openUserProfile(profileId, {
       displayName: name,
       avatarColor,
+      isBot: profileId.startsWith('bot:') ? true : fallback?.isBot,
       ...fallback,
     });
   };

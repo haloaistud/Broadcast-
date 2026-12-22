@@ -1,7 +1,7 @@
 import React from 'react';
-import { Lock, Menu, Radio, Shield, Tv, User } from 'lucide-react';
+import { HelpCircle, Lock, Menu, Radio, Shield, Tv, User } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
-import { getInitials } from '../utils/format';
+import { FALLBACK_COVER_DATA_URI, getInitials } from '../utils/format';
 
 export const TopBar: React.FC = () => {
   const {
@@ -18,6 +18,8 @@ export const TopBar: React.FC = () => {
     logoutAccount,
     channels,
     activeChannel,
+    helpWidgetOpen,
+    setHelpWidgetOpen,
   } = useStudio();
 
   const liveChannelsCount = channels.filter(c => c.isLive).length;
@@ -49,6 +51,9 @@ export const TopBar: React.FC = () => {
               src="/images/superstar_app_icon_1784839923418.jpg"
               alt="Superstar Broadcast Hub"
               referrerPolicy="no-referrer"
+              onError={e => {
+                e.currentTarget.src = FALLBACK_COVER_DATA_URI;
+              }}
               className="h-8 w-8 rounded-lg border border-white/10 object-cover"
             />
             <span className="font-heading text-sm font-bold tracking-tight text-white sm:text-base">
@@ -69,18 +74,18 @@ export const TopBar: React.FC = () => {
           )}
         </div>
 
-        {/* Center Zone: 4-5 concise single-line nav links */}
-        <nav aria-label="Primary studio navigation" className="hidden md:flex items-center gap-1">
+        {/* Center Zone: concise single-line nav links */}
+        <nav aria-label="Primary studio navigation" className="hidden md:flex items-center gap-6 lg:gap-8">
           <button
             type="button"
             onClick={() => {
               setRole('viewer');
               setViewerSubTab('stage');
             }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition ${
-              viewMode === 'viewer' && viewerSubTab !== 'podcasts'
-                ? 'bg-white/10 text-white'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
+            className={`py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition border-b-2 ${
+              viewMode === 'viewer' && (viewerSubTab === 'stage' || viewerSubTab === 'multiview')
+                ? 'border-indigo-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-100'
             }`}
           >
             <span className="inline-flex items-center gap-1.5">
@@ -95,10 +100,10 @@ export const TopBar: React.FC = () => {
               setRole('viewer');
               setViewerSubTab('podcasts');
             }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition ${
+            className={`py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition border-b-2 ${
               viewMode === 'viewer' && viewerSubTab === 'podcasts'
-                ? 'bg-white/10 text-white'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
+                ? 'border-indigo-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-100'
             }`}
           >
             Podcasts
@@ -137,8 +142,21 @@ export const TopBar: React.FC = () => {
           </button>
         </nav>
 
-        {/* Right Zone: Single clean Account / Profile CTA */}
+        {/* Right Zone: Optional Help trigger + Account / Profile CTA */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setHelpWidgetOpen(!helpWidgetOpen)}
+            aria-label="Toggle help guide"
+            title="Help & quick guide"
+            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition shrink-0 ${
+              helpWidgetOpen
+                ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
+                : 'border-white/[0.08] bg-[#111827] text-slate-400 hover:border-white/20 hover:text-white'
+            }`}
+          >
+            <HelpCircle className="h-4 w-4" />
+          </button>
           {authUser ? (
             <div className="flex items-center gap-2">
               <button
@@ -191,7 +209,9 @@ export const TopBar: React.FC = () => {
             setViewerSubTab('stage');
           }}
           className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 ${
-            viewMode === 'viewer' && viewerSubTab !== 'podcasts' ? 'bg-white/10 text-white' : 'text-slate-400'
+            viewMode === 'viewer' && (viewerSubTab === 'stage' || viewerSubTab === 'multiview')
+              ? 'bg-white/10 text-white'
+              : 'text-slate-400'
           }`}
         >
           Watch

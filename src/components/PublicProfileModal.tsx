@@ -1,5 +1,5 @@
 import React from 'react';
-import { Calendar, ExternalLink, Globe, Radio, ShieldCheck, User, X } from 'lucide-react';
+import { Bot, Calendar, ExternalLink, Globe, Radio, ShieldCheck, User, X } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { formatJoinDate, getInitials, isSafeHttpUrl } from '../utils/format';
 
@@ -70,7 +70,12 @@ export const PublicProfileModal: React.FC = () => {
               <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium capitalize text-indigo-300">
                 {inspectedProfile.role}
               </span>
-              {inspectedProfile.isRegistered ? (
+              {inspectedProfile.isBot ? (
+                <span className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0B0F17] px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                  <Bot className="h-3 w-3 text-indigo-300" />
+                  Bot
+                </span>
+              ) : inspectedProfile.isRegistered ? (
                 <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Verified Profile

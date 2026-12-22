@@ -93,7 +93,11 @@ export interface PublicUserProfile {
   createdAt: string;
   activeChannelId?: string;
   activeChannelName?: string;
+  isBot?: boolean;
+  botRole?: BotRole;
 }
+
+export type BotRole = 'npc_admin' | 'npc_user' | 'npc_mod' | 'npc_ux';
 
 export interface ChatMessage {
   id: string;
@@ -106,6 +110,8 @@ export interface ChatMessage {
   type: 'broadcaster' | 'viewer' | 'system';
   timestamp: string;
   replyTo?: { username: string; text: string } | null;
+  isBot?: boolean;
+  botRole?: BotRole;
 }
 
 export interface PollOption {
@@ -114,10 +120,32 @@ export interface PollOption {
 }
 
 export interface Poll {
+  id: string;
   question: string;
   options: PollOption[];
   totalVotes: number;
+  createdAt: string;
+  createdBy: string;
 }
+
+export interface QAQuestion {
+  id: string;
+  channelId: string;
+  authorId: string;
+  authorProfileId: string;
+  authorName: string;
+  authorAvatarColor: string;
+  anonymous: boolean;
+  text: string;
+  upvotes: number;
+  status: 'open' | 'answered';
+  pinned: boolean;
+  createdAt: string;
+  answeredAt?: string | null;
+  answeredBy?: string | null;
+}
+
+export type QAModerationAction = 'answer' | 'reopen' | 'pin' | 'unpin' | 'delete';
 
 export interface ChannelGuest {
   socketId: string;
@@ -129,9 +157,65 @@ export interface ChannelGuest {
   joinedAt: number;
 }
 
-export interface LinkedGoogleChatSpace {
-  name: string;
-  displayName: string;
+export interface PodcastChannelEpisode {
+  id: string;
+  title: string;
+  audioUrl: string;
+  publishedAt: string;
+  durationSeconds: number;
+  summary: string;
+  coverUrl: string;
+}
+
+export interface PodcastChannelItem {
+  id: string;
+  title: string;
+  author: string;
+  description: string;
+  feedUrl: string;
+  websiteUrl?: string;
+  artworkUrl: string;
+  topic: '#Podcasts' | '#TechTalks' | '#LiveMusic' | '#Gaming';
+  isDefault: boolean;
+  lastFetchedAt: string | null;
+  error: string | null;
+  episodes: PodcastChannelEpisode[];
+}
+
+export interface PodcastSearchResult {
+  collectionId: number;
+  title: string;
+  author: string;
+  feedUrl: string;
+  artworkUrl: string;
+  genre: string;
+  trackCount: number;
+}
+
+export interface CuedAudioBroadcast {
+  id: string;
+  title: string;
+  showName: string;
+  host: string;
+  audioUrl: string;
+  coverUrl?: string;
+  durationSeconds: number;
+  topic: string;
+  cuedBy: string;
+  cuedAt: string;
+}
+
+export type AudioCueCategory = 'stinger' | 'sfx';
+
+export interface AudioCueEvent {
+  id: string;
+  channelId: string;
+  cueId: string;
+  label: string;
+  category: AudioCueCategory;
+  durationSec: number;
+  triggeredBy: string;
+  triggeredAt: string;
 }
 
 export interface BroadcastChannelState {
@@ -140,20 +224,20 @@ export interface BroadcastChannelState {
   topic: string;
   hostName: string;
   hostProfileId: string | null;
-  slotType: 'main' | 'custom';
+  slotType: 'main' | 'podcast' | 'custom';
   broadcasterId: string | null;
   isLive: boolean;
   startTime: number | null;
   scene: string;
   lowerThird: { enabled: boolean; text: string };
   audioChannels: { hostMic: number; micMuted: boolean };
+  cuedAudio: CuedAudioBroadcast | null;
   themeColor: string;
   viewerCount: number;
   guests: ChannelGuest[];
   reactionCount: number;
   pinnedMessage: ChatMessage | null;
   activePoll: Poll | null;
-  googleChatSpace?: LinkedGoogleChatSpace | null;
 }
 
 export interface RoomParticipant {
@@ -165,6 +249,8 @@ export interface RoomParticipant {
   avatarColor: string;
   tagline: string;
   isRegistered: boolean;
+  isBot?: boolean;
+  botRole?: BotRole;
 }
 
 export interface ConnectedUserSnapshot {
@@ -179,6 +265,8 @@ export interface ConnectedUserSnapshot {
   activeChannelName: string;
   broadcasterChannelId: string | null;
   connectedAt: string;
+  isBot?: boolean;
+  botRole?: BotRole;
 }
 
 export interface TelemetrySample {
@@ -245,4 +333,204 @@ export interface StreamDiagnostics {
   fps: number | null;
   bitrateKbps: number | null;
   lastError: string | null;
+}
+
+export interface InviteRecord {
+  code: string;
+  channelId: string;
+  inviterName: string;
+  customTagline: string;
+  clicks: number;
+  joins: number;
+  createdAt: string;
+}
+
+export interface InviteSummary {
+  totalClicks: number;
+  totalJoins: number;
+  channelClicks: number;
+  channelJoins: number;
+}
+
+export interface InviteArrival {
+  code: string;
+  channelId: string;
+  inviterName: string | null;
+  tagline: string | null;
+}
+
+export interface BotIdentity {
+  id: string;
+  role: BotRole;
+  displayName: string;
+  avatarColor: string;
+  tagline: string;
+  bio: string;
+  favoriteTopic: string;
+  links: ProfileLinks;
+  createdAt: string;
+  isBot: true;
+  allowedActions: string[];
+}
+
+export interface BotPersonaVersion {
+  version: number;
+  systemPrompt: string;
+  tone: 'warm' | 'neutral' | 'concise' | 'playful';
+  slangLevel: 'none' | 'light' | 'casual';
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface BotPersonaConfig {
+  role: BotRole;
+  displayName: string;
+  version: number;
+  systemPrompt: string;
+  tone: 'warm' | 'neutral' | 'concise' | 'playful';
+  slangLevel: 'none' | 'light' | 'casual';
+  allowedActions: string[];
+  updatedAt: string;
+  history: BotPersonaVersion[];
+}
+
+export interface RoomBotConfig {
+  npc_admin: boolean;
+  npc_user: boolean;
+  npc_mod: boolean;
+  npc_ux: boolean;
+}
+
+export interface BotErrorCorrectionReport {
+  prunedMutes: number;
+  prunedSlowModes: number;
+  clearedOrphanRooms: number;
+  circuitReset: boolean;
+  recoveredAt: string;
+  summary: string;
+}
+
+export interface BotBudgetState {
+  dateUtc: string;
+  dailyAiLimit: number;
+  usedToday: number;
+  deterministicCountToday: number;
+  skippedBusyCount: number;
+  alertThresholdPct: number;
+}
+
+export interface BotHealthState {
+  queueDepth: number;
+  consecutiveErrors: number;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  backoffUntil: string | null;
+  mode: 'hybrid' | 'deterministic-fallback' | 'paused';
+  geminiConfigured: boolean;
+  lastAiCallAt: string | null;
+  banterTurnsUsed: number;
+}
+
+export interface BotOrchestratorSettings {
+  globalEnabled: boolean;
+  dailyAiLimit: number;
+  perRoomCooldownSec: number;
+  busyChatMsgsPerMin: number;
+  idleCheckInSec: number;
+  slowModeDefaultSec: number;
+  rooms: Record<string, RoomBotConfig>;
+}
+
+export interface ModerationMuteRecord {
+  id: string;
+  targetKey: string;
+  targetSocketId: string | null;
+  username: string;
+  channelId: string;
+  channelName: string;
+  reason: string;
+  expiresAt: string;
+  createdAt: string;
+  issuedBy: 'npc_mod' | 'admin';
+}
+
+export interface RoomSlowModeState {
+  channelId: string;
+  seconds: number;
+  expiresAt: string;
+  reason: string;
+}
+
+export interface ModerationEscalationTicket {
+  id: string;
+  channelId: string;
+  channelName: string;
+  targetKey: string;
+  targetSocketId: string | null;
+  username: string;
+  messageText: string;
+  reason: string;
+  severity: 'low' | 'medium' | 'high';
+  recommendedAction: 'warn' | 'temp_mute' | 'human_ban_review';
+  source: 'deterministic' | 'gemini-4-hydrogen' | 'user_ping';
+  status: 'open' | 'approved' | 'dismissed';
+  createdAt: string;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+  resolutionNote?: string | null;
+}
+
+export interface UXFrictionEvent {
+  id: string;
+  channelId: string;
+  screen: string;
+  intent: string;
+  dropOffStep: string;
+  resolution: string;
+  triggerType: 'failed_tap' | 'abandoned_setup' | 'rage_click' | 'help_query' | 'stream_error';
+  createdAt: string;
+}
+
+export interface UXTipCard {
+  id: string;
+  title: string;
+  message: string;
+  screen: string;
+  actionLabel?: string;
+  actionTarget?: 'help' | 'stage' | 'podcasts' | 'broadcaster' | 'multiview' | 'auth';
+  createdAt: string;
+  source: 'deterministic' | 'gemini-4-hydrogen';
+}
+
+export interface UXFrictionSummary {
+  headline: string;
+  topFrictionPoints: string[];
+  recommendedFixes: string[];
+  eventCount: number;
+  generatedAt: string;
+  source: 'deterministic' | 'gemini-4-hydrogen';
+}
+
+export interface UserModerationState {
+  channelId: string;
+  mutedUntil: number | null;
+  muteReason: string | null;
+  slowModeSec: number;
+  slowModeUntil: number | null;
+  lastSentAt: number | null;
+}
+
+export interface BotDashboardSnapshot {
+  identities: BotIdentity[];
+  settings: BotOrchestratorSettings;
+  budget: BotBudgetState;
+  health: BotHealthState;
+  personas: BotPersonaConfig[];
+  mutes: ModerationMuteRecord[];
+  slowModes: RoomSlowModeState[];
+  escalations: ModerationEscalationTicket[];
+  uxEvents: UXFrictionEvent[];
+  latestUxSummary: UXFrictionSummary | null;
+  lastErrorCorrection: BotErrorCorrectionReport | null;
+  channels: { id: string; name: string; isLive: boolean; humanViewerCount: number }[];
 }
