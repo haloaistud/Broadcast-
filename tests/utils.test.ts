@@ -10,8 +10,6 @@ import {
 } from '../server/security';
 import { DEFAULT_REAL_PODCAST_FEEDS } from '../server/podcastChannels';
 import { createChannelRecord, serializeChannel } from '../server/store';
-import { getAllBotPublicProfiles, getBotPublicProfile } from '../server/botOrchestrator';
-import { AUDIO_CUE_PRESETS } from '../src/utils/audioCueEngine';
 
 describe('Formatting & Security Helpers', () => {
   it('formats durations cleanly across seconds, minutes, and hours', () => {
@@ -84,34 +82,5 @@ describe('Formatting & Security Helpers', () => {
     const serialized = serializeChannel(ch);
     assert.equal(serialized.cuedAudio?.showName, 'The Breakfast Club');
     assert.equal(serialized.cuedAudio?.audioUrl, 'https://example.com/episode.mp3');
-  });
-
-  it('defines unique, valid audio cue presets for broadcast stingers and SFX', () => {
-    assert.ok(AUDIO_CUE_PRESETS.length >= 6);
-    const ids = new Set(AUDIO_CUE_PRESETS.map(p => p.id));
-    assert.equal(ids.size, AUDIO_CUE_PRESETS.length);
-    for (const preset of AUDIO_CUE_PRESETS) {
-      assert.ok(preset.category === 'stinger' || preset.category === 'sfx');
-      assert.ok(preset.durationSec > 0 && preset.durationSec <= 5);
-      assert.ok(preset.label.length > 0 && preset.shortLabel.length > 0);
-    }
-  });
-
-  it('builds complete public profiles for AI user and admin bots with isBot flag', () => {
-    const profiles = getAllBotPublicProfiles();
-    assert.equal(profiles.length, 4);
-    for (const p of profiles) {
-      assert.equal(p.isBot, true);
-      assert.ok(p.displayName.length > 0);
-      assert.ok(p.bio.length > 20);
-      assert.ok(p.tagline.length > 5);
-      assert.ok(p.favoriteTopic.startsWith('#'));
-    }
-    const adminBot = getBotPublicProfile('bot:npc_admin');
-    assert.equal(adminBot?.role, 'admin');
-    assert.equal(adminBot?.isBot, true);
-    const companionBot = getBotPublicProfile('bot:npc_user');
-    assert.equal(companionBot?.role, 'listener');
-    assert.equal(getBotPublicProfile('bot:nonexistent'), null);
   });
 });

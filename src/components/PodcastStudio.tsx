@@ -27,9 +27,6 @@ import {
 const PodcastChannelsSection = lazy(() =>
   import('./PodcastChannelsSection').then(m => ({ default: m.PodcastChannelsSection }))
 );
-const FloatingAudioCueBar = lazy(() =>
-  import('./FloatingAudioCueBar').then(m => ({ default: m.FloatingAudioCueBar }))
-);
 
 const PODCAST_TOPICS = ['all', '#Podcasts', '#TechTalks', '#LiveMusic', '#Gaming'];
 
@@ -116,7 +113,7 @@ export const PodcastStudio: React.FC = () => {
       : 0;
 
   return (
-    <div className="space-y-6 pb-28">
+    <div className="space-y-6">
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
@@ -786,11 +783,6 @@ export const PodcastStudio: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* Dedicated Floating Audio Cue Preview & Live Stinger Player Bar */}
-      <Suspense fallback={null}>
-        <FloatingAudioCueBar />
-      </Suspense>
     </div>
   );
 };

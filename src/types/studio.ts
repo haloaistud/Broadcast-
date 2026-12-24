@@ -93,8 +93,6 @@ export interface PublicUserProfile {
   createdAt: string;
   activeChannelId?: string;
   activeChannelName?: string;
-  isBot?: boolean;
-  botRole?: BotRole;
 }
 
 export type BotRole = 'npc_admin' | 'npc_user' | 'npc_mod' | 'npc_ux';
@@ -203,19 +201,6 @@ export interface CuedAudioBroadcast {
   topic: string;
   cuedBy: string;
   cuedAt: string;
-}
-
-export type AudioCueCategory = 'stinger' | 'sfx';
-
-export interface AudioCueEvent {
-  id: string;
-  channelId: string;
-  cueId: string;
-  label: string;
-  category: AudioCueCategory;
-  durationSec: number;
-  triggeredBy: string;
-  triggeredAt: string;
 }
 
 export interface BroadcastChannelState {
@@ -365,10 +350,6 @@ export interface BotIdentity {
   displayName: string;
   avatarColor: string;
   tagline: string;
-  bio: string;
-  favoriteTopic: string;
-  links: ProfileLinks;
-  createdAt: string;
   isBot: true;
   allowedActions: string[];
 }

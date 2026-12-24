@@ -23,15 +23,8 @@ const ROLE_LABELS: Record<BotRole, string> = {
 };
 
 export const BotOrchestratorPanel: React.FC = () => {
-  const {
-    botDashboard,
-    setBotDashboard,
-    refreshBotDashboard,
-    actorHeaders,
-    authUser,
-    openUserProfile,
-    notify,
-  } = useStudio();
+  const { botDashboard, setBotDashboard, refreshBotDashboard, actorHeaders, authUser, notify } =
+    useStudio();
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [escalationFilter, setEscalationFilter] = useState<'open' | 'all'>('open');
@@ -787,52 +780,15 @@ export const BotOrchestratorPanel: React.FC = () => {
               ) : (
                 <>
                   <p className="text-xs leading-relaxed text-slate-300 line-clamp-4">{p.systemPrompt}</p>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const id = botDashboard.identities.find(item => item.role === p.role);
-                          openUserProfile(id?.id || `bot:${p.role}`, {
-                            displayName: p.displayName,
-                            avatarColor: id?.avatarColor,
-                            tagline: id?.tagline,
-                            bio: id?.bio,
-                            favoriteTopic: id?.favoriteTopic,
-                            createdAt: id?.createdAt,
-                            isBot: true,
-                            botRole: p.role,
-                            isRegistered: true,
-                          });
-                        }}
-                        className="rounded border border-white/10 bg-[#0B0F17] px-2 py-1 text-[10px] font-medium text-slate-300 hover:border-indigo-400/40 hover:text-white"
-                      >
-                        Profile
-                      </button>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          disabled={busyKey === `engage:${p.role}`}
-                          onClick={() =>
-                            callBotApi(
-                              `engage:${p.role}`,
-                              '/api/bots/engage',
-                              'POST',
-                              { channelId: 'main-stage', role: p.role },
-                              `${p.displayName} engaged Main Channel.`
-                            )
-                          }
-                          className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-                        >
-                          {busyKey === `engage:${p.role}` ? 'Sending...' : 'Engage'}
-                        </button>
-                      )}
-                    </div>
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-[10px] text-slate-500 truncate">
+                      {p.allowedActions.join(' · ')}
+                    </span>
                     {isAdmin && (
                       <button
                         type="button"
                         onClick={() => startEditPersona(p)}
-                        className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300 shrink-0"
+                        className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300 shrink-0 ml-2"
                       >
                         Edit
                       </button>

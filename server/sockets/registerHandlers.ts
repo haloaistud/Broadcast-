@@ -39,8 +39,6 @@ import {
   triggerUxTipAndLog,
 } from '../botOrchestrator';
 
-import { AUDIO_CUE_PRESET_MAP } from '../../src/utils/audioCueEngine';
-
 let userCounter = 0;
 
 export function registerSocketHandlers(io: Server) {
@@ -791,59 +789,6 @@ export function registerSocketHandlers(io: Server) {
 
         broadcastChannelsSync(io);
         io.emit('channel:updated', serializeChannel(ch));
-      })
-    );
-
-    let lastStingerTriggeredAt = 0;
-    socket.on(
-      'channel:trigger-stinger',
-      safeHandler(async ({ channelId, cueId }: { channelId?: string; cueId?: string } = {}) => {
-        if (!hasCreatorProfile()) {
-          socket.emit('auth:required', {
-            requestedRole: 'broadcaster',
-            message: 'Sign in with a creator profile to merge audio cues into the main stream feed.',
-          });
-          return;
-        }
-        const cleanCueId = typeof cueId === 'string' ? cueId.trim() : '';
-        const preset = AUDIO_CUE_PRESET_MAP[cleanCueId];
-        if (!preset) {
-          socket.emit('serverError', {
-            message: 'Unknown broadcast audio cue selected.',
-            code: 'INVALID_AUDIO_CUE',
-          });
-          return;
-        }
-        const now = Date.now();
-        if (now - lastStingerTriggeredAt < 1200) {
-          return;
-        }
-        const chId =
-          channelId ||
-          socket.data.broadcasterChannelId ||
-          socket.data.activeChannelId ||
-          defaultChannelId;
-        const ch = channels.get(chId);
-        if (!ch) return;
-        if (ch.broadcasterId && ch.broadcasterId !== socket.id) {
-          socket.emit('serverError', {
-            message: 'Only the active broadcaster can merge sound cues onto this live feed.',
-            code: 'NOT_BROADCASTER',
-          });
-          return;
-        }
-        lastStingerTriggeredAt = now;
-        const cueEvent = {
-          id: `stinger-${now}-${Math.random().toString(36).slice(2, 6)}`,
-          channelId: ch.id,
-          cueId: preset.id,
-          label: preset.label,
-          category: preset.category,
-          durationSec: preset.durationSec,
-          triggeredBy: String(socket.data.username || 'Host').slice(0, 40),
-          triggeredAt: new Date(now).toISOString(),
-        };
-        io.to(`channel:${ch.id}`).emit('channel:stinger-fired', cueEvent);
       })
     );
 

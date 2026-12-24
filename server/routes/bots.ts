@@ -14,7 +14,6 @@ import {
   rollbackPersonaConfig,
   runCappedBanterExchange,
   runErrorCorrection,
-  triggerBotEngagement,
   updateOrchestratorSettings,
   updatePersonaConfig,
 } from '../botOrchestrator';
@@ -154,18 +153,6 @@ export function createBotsRouter(io: Server): Router {
       res.json({ ok: true, ...result, snapshot: getBotDashboardSnapshot(io) });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Unable to run banter check.' });
-    }
-  });
-
-  router.post('/bots/engage', requireCreatorProfile, async (req: Request, res: Response) => {
-    if (!requireBotAdmin(req, res)) return;
-    const channelId = String(req.body?.channelId || 'main-stage').trim().slice(0, 64);
-    const role: BotRole = isValidBotRole(req.body?.role) ? req.body.role : 'npc_user';
-    try {
-      const result = await triggerBotEngagement(io, channelId, role);
-      res.json({ ok: true, ...result, snapshot: getBotDashboardSnapshot(io) });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Unable to trigger bot engagement.' });
     }
   });
 

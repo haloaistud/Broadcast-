@@ -35,11 +35,10 @@ export const UserAvatarBadge: React.FC<UserAvatarBadgeProps> = ({
   const { openUserProfile } = useStudio();
 
   const handleClick = () => {
-    if (!profileId || profileId === 'system') return;
+    if (!profileId || profileId === 'system' || profileId.startsWith('bot:')) return;
     openUserProfile(profileId, {
       displayName: name,
       avatarColor,
-      isBot: profileId.startsWith('bot:') ? true : fallback?.isBot,
       ...fallback,
     });
   };

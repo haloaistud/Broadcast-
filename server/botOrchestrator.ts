@@ -13,7 +13,6 @@ import type {
   ChatMessage,
   ModerationEscalationTicket,
   ModerationMuteRecord,
-  PublicUserProfile,
   RoomBotConfig,
   RoomParticipant,
   RoomSlowModeState,
@@ -51,11 +50,7 @@ export const BOT_IDENTITIES: Record<BotRole, BotIdentity> = {
     role: 'npc_admin',
     displayName: resolveMainAdminBotName(),
     avatarColor: '#3730a3',
-    tagline: 'Platform Operations · Broadcast Systems Admin',
-    bio: 'Automated studio administrator overseeing live room health, tier coordination, and self-healing error checks across Superstar Broadcast Hub.',
-    favoriteTopic: '#TechTalks',
-    links: {},
-    createdAt: '2025-01-10T12:00:00.000Z',
+    tagline: 'Supervises bot tiers and runs automated error correction',
     isBot: true,
     allowedActions: ['orchestrate_tiers', 'error_correction', 'health_audit', 'clear_stale_state'],
   },
@@ -64,11 +59,7 @@ export const BOT_IDENTITIES: Record<BotRole, BotIdentity> = {
     role: 'npc_user',
     displayName: 'Host Companion',
     avatarColor: '#0f766e',
-    tagline: 'Regular listener · Culture & Late-Night Live Streams',
-    bio: 'Always tuned into the Main Channel for breaking urban podcasts, live DJ sets, and Q&A drops. Happy to welcome newcomers and spark conversation.',
-    favoriteTopic: '#Podcasts',
-    links: {},
-    createdAt: '2025-02-04T15:30:00.000Z',
+    tagline: 'Welcomes listeners and keeps live chat warm',
     isBot: true,
     allowedActions: ['post_chat', 'react', 'vote_poll'],
   },
@@ -77,11 +68,7 @@ export const BOT_IDENTITIES: Record<BotRole, BotIdentity> = {
     role: 'npc_mod',
     displayName: 'Room Moderator',
     avatarColor: '#b45309',
-    tagline: 'Community Safety · Calm & Fair Moderation',
-    bio: 'Keeping broadcasts welcoming and spam-free. Tag @mod anytime for questions about room rules, slow-mode, or escalation to the human admin team.',
-    favoriteTopic: '#LiveMusic',
-    links: {},
-    createdAt: '2025-01-22T09:15:00.000Z',
+    tagline: 'Enforces rules, slow-mode, and safety checks',
     isBot: true,
     allowedActions: ['warn', 'slow_mode', 'temp_mute', 'escalate_ticket'],
   },
@@ -90,54 +77,11 @@ export const BOT_IDENTITIES: Record<BotRole, BotIdentity> = {
     role: 'npc_ux',
     displayName: 'Studio Guide',
     avatarColor: '#4f46e5',
-    tagline: 'Onboarding Helper · Audio & Stream Setup Tips',
-    bio: 'Here to help you navigate Broadcaster Studio, Podcast Channels, Polls & Q&A, and live audio cues without interrupting your playback.',
-    favoriteTopic: '#Gaming',
-    links: {},
-    createdAt: '2025-03-01T18:45:00.000Z',
+    tagline: 'Private navigation tips and UX friction auditing',
     isBot: true,
     allowedActions: ['private_tip_card', 'log_ux_event'],
   },
 };
-
-const BOT_PUBLIC_ROLE_LABEL: Record<BotRole, string> = {
-  npc_admin: 'admin',
-  npc_user: 'listener',
-  npc_mod: 'moderator',
-  npc_ux: 'guide',
-};
-
-export function getBotPublicProfile(profileId: string): PublicUserProfile | null {
-  const role = ALL_BOT_ROLES.find(r => BOT_IDENTITIES[r].id === profileId);
-  if (!role) return null;
-  const id = BOT_IDENTITIES[role];
-  const activeChannel =
-    Array.from(channels.values()).find(ch => isBotEnabledInRoom(ch.id, role)) ||
-    channels.get('main-stage');
-  return {
-    id: id.id,
-    displayName: id.displayName,
-    role: BOT_PUBLIC_ROLE_LABEL[role],
-    isRegistered: true,
-    tagline: id.tagline,
-    bio: id.bio,
-    favoriteTopic: id.favoriteTopic,
-    avatarColor: id.avatarColor,
-    links: id.links,
-    createdAt: id.createdAt,
-    activeChannelId: activeChannel?.id,
-    activeChannelName: activeChannel?.name,
-    isBot: true,
-    botRole: role,
-  };
-}
-
-export function getAllBotPublicProfiles(): PublicUserProfile[] {
-  if (!state.settings.globalEnabled) return [];
-  return ALL_BOT_ROLES.map(r => getBotPublicProfile(BOT_IDENTITIES[r].id)).filter(
-    (p): p is PublicUserProfile => Boolean(p)
-  );
-}
 
 function defaultPersonas(): BotPersonaConfig[] {
   const now = new Date().toISOString();
@@ -1052,12 +996,6 @@ export function onStreamStarted(io: Server, channelId: string) {
   if (!ch) return;
   schedulePacedTask(2500, 5500, async () => {
     if (!isBotEnabledInRoom(channelId, 'npc_user')) return;
-    io.to(`channel:${channelId}`).emit('newEmoji', {
-      emoji: '🔥',
-      channelId,
-      reactionCount: ch.reactionCount,
-      id: `bot-react-${Date.now()}`,
-    });
     const persona = getPersona('npc_user');
     const aiReply = await callGeminiText({
       systemInstruction: persona.systemPrompt,
@@ -1238,72 +1176,6 @@ export async function runCappedBanterExchange(io: Server, channelId: string): Pr
     notifyBotsUpdated(io);
   });
   return { turns: lines.length };
-}
-
-/**
- * Triggers a realistic, profile-backed engagement check-in from a chosen bot role
- * (posts a contextual chat message plus a subtle floating stage reaction).
- */
-export async function triggerBotEngagement(
-  io: Server,
-  channelId: string,
-  role: BotRole = 'npc_user'
-): Promise<{ role: BotRole; text: string; emoji: string }> {
-  const ch = channels.get(channelId);
-  if (!ch) throw new Error('Channel not found.');
-  if (!state.settings.globalEnabled) {
-    throw new Error('Resume the Bot Orchestrator before triggering engagement.');
-  }
-  if (!isBotEnabledInRoom(channelId, role)) {
-    throw new Error(`Enable ${BOT_IDENTITIES[role].displayName} in ${ch.name} first.`);
-  }
-
-  const persona = getPersona(role);
-  const emojiByRole: Record<BotRole, string> = {
-    npc_admin: '🎙️',
-    npc_user: '🔥',
-    npc_mod: '👏',
-    npc_ux: '❤️',
-  };
-  const fallbackByRole: Record<BotRole, string> = {
-    npc_admin: `${ch.name} systems look smooth—enjoy the ${ch.isLive ? 'live stream' : 'cued podcast channels'} and reach out if you spot any glitches.`,
-    npc_user: ch.cuedAudio
-      ? `Vibing to ${ch.cuedAudio.showName} on the Audio Channel right now—what's everyone's take so far?`
-      : `Good energy in ${ch.name}! Drop what topic or podcast you want cued up next.`,
-    npc_mod: `Quick check-in from moderation: keep chat respectful and tag @mod if anything needs a closer look.`,
-    npc_ux: `Tip: click any name in chat to inspect their profile, or open the Help guide anytime for quick studio shortcuts.`,
-  };
-
-  const mem = (roomHumanMemory.get(channelId) || []).slice(-10);
-  const contextLines = mem.map(m => `${m.username}: ${m.text}`).join('\n');
-  const aiText = await callGeminiText({
-    systemInstruction: persona.systemPrompt,
-    input: [
-      `Channel: ${ch.name} (${ch.topic}) · Live: ${ch.isLive ? 'Yes' : 'Standby'}`,
-      ch.cuedAudio ? `Cued podcast: ${ch.cuedAudio.title} (${ch.cuedAudio.showName})` : '',
-      contextLines ? `Recent chat:\n${contextLines}` : '',
-      'Write 1 short, natural, engaging sentence fitting your role and profile.',
-    ]
-      .filter(Boolean)
-      .join('\n'),
-  });
-
-  const text = aiText || fallbackByRole[role];
-  if (!aiText) {
-    state.budget.deterministicCountToday += 1;
-    writeStateAtomic();
-  }
-
-  const emoji = emojiByRole[role];
-  io.to(`channel:${ch.id}`).emit('newEmoji', {
-    emoji,
-    channelId: ch.id,
-    reactionCount: ch.reactionCount,
-    id: `bot-react-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-  });
-  postBotMessage(io, ch.id, role, text);
-  notifyBotsUpdated(io);
-  return { role, text, emoji };
 }
 
 export async function generateUxFrictionSummary(): Promise<UXFrictionSummary> {

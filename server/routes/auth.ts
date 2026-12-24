@@ -29,7 +29,6 @@ import {
   broadcastPlatformUsers,
   buildSocketPublicProfile,
 } from '../realtime';
-import { getAllBotPublicProfiles, getBotPublicProfile } from '../botOrchestrator';
 
 export function createAuthRouter(io: Server): Router {
   const router = Router();
@@ -200,13 +199,6 @@ export function createAuthRouter(io: Server): Router {
       }
     }
 
-    for (const botProfile of getAllBotPublicProfiles()) {
-      if (!seen.has(botProfile.id)) {
-        seen.add(botProfile.id);
-        profiles.push(botProfile);
-      }
-    }
-
     res.json({ profiles });
   });
 
@@ -215,14 +207,6 @@ export function createAuthRouter(io: Server): Router {
     if (!targetId) {
       res.status(400).json({ error: 'Profile ID is required.' });
       return;
-    }
-
-    if (targetId.startsWith('bot:')) {
-      const botProfile = getBotPublicProfile(targetId);
-      if (botProfile) {
-        res.json({ profile: botProfile });
-        return;
-      }
     }
 
     const registered = usersById.get(targetId);

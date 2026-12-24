@@ -167,7 +167,6 @@ export const ViewerStage: React.FC = () => {
     setPodcastVolume,
     playExternalAudio,
     clearCuedAudioFromChannel,
-    lastFiredStinger,
     moderationState,
     reportUxFriction,
     notify,
@@ -657,12 +656,6 @@ export const ViewerStage: React.FC = () => {
                   {isSelfBroadcastingActiveChannel && (
                     <span className="rounded bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                       Your Broadcast
-                    </span>
-                  )}
-                  {lastFiredStinger && (
-                    <span className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950 animate-pulse shrink-0">
-                      <Radio className="h-3 w-3" />
-                      SFX: {lastFiredStinger.label}
                     </span>
                   )}
                 </div>

@@ -12,7 +12,6 @@ import {
 } from 'firebase/auth';
 import type {
   AppViewMode,
-  AudioCueEvent,
   AuthUser,
   BotDashboardSnapshot,
   BroadcastChannelState,
@@ -56,7 +55,6 @@ import {
   tuneVideoSenderQuality,
 } from '../utils/mediaCapture';
 import { RealPodcastAudioPlayer } from '../utils/podcastPlayer';
-import { getAudioCuePreset, playAudioCue } from '../utils/audioCueEngine';
 import { formatUserError, readJsonSafe } from '../utils/format';
 
 interface FloatingReaction {
@@ -299,8 +297,6 @@ interface StudioContextValue {
     channelId?: string
   ) => void;
   clearCuedAudioFromChannel: (channelId?: string) => void;
-  lastFiredStinger: AudioCueEvent | null;
-  triggerAudioCueOnChannel: (cueId: string, channelId?: string) => boolean;
   addPodcastModalOpen: boolean;
   setAddPodcastModalOpen: (open: boolean) => void;
 
@@ -412,7 +408,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showName: string;
     coverUrl?: string;
   } | null>(null);
-  const [lastFiredStinger, setLastFiredStinger] = useState<AudioCueEvent | null>(null);
 
   // Admin & Bot Orchestrator
   const [platformStats, setPlatformStats] = useState<PlatformStats | null>(null);
@@ -496,7 +491,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const pendingIceCandidatesRef = useRef<Map<RTCPeerConnection, RTCIceCandidateInit[]>>(new Map());
   const bytesTrackerRef = useRef<{ bytes: number; timestamp: number } | null>(null);
   const typingTimerRef = useRef<number | null>(null);
-  const stingerTimerRef = useRef<number | null>(null);
   const podcastPlayerRef = useRef<RealPodcastAudioPlayer | null>(null);
   const stageMutedRef = useRef<boolean>(stageMuted);
   const viewerAudioLevelRef = useRef<number>(viewerAudioLevel);
@@ -735,9 +729,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => {
     return () => {
       podcastPlayerRef.current?.stop();
-      if (stingerTimerRef.current) {
-        window.clearTimeout(stingerTimerRef.current);
-      }
     };
   }, []);
 
@@ -1377,19 +1368,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       s.on('channel:pinned', ({ channelId, pinnedMessage }: { channelId: string; pinnedMessage: ChatMessage | null }) => {
         setChannels(prev => prev.map(ch => (ch.id === channelId ? { ...ch, pinnedMessage } : ch)));
-      });
-
-      s.on('channel:stinger-fired', (evt: AudioCueEvent) => {
-        if (!evt?.cueId) return;
-        if (evt.channelId && evt.channelId !== activeChannelIdRef.current) return;
-        setLastFiredStinger(evt);
-        if (stingerTimerRef.current) window.clearTimeout(stingerTimerRef.current);
-        stingerTimerRef.current = window.setTimeout(() => {
-          setLastFiredStinger(null);
-        }, Math.max(2600, Math.ceil((evt.durationSec || 2) * 1000) + 900));
-        if (!stageMutedRef.current) {
-          playAudioCue(evt.cueId, Math.max(25, viewerAudioLevelRef.current));
-        }
       });
 
       s.on(
@@ -2069,7 +2047,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const openUserProfile = useCallback(
     async (profileId: string, fallback?: Partial<PublicUserProfile>) => {
       if (!profileId || profileId === 'system') return;
-      const isBotProfile = profileId.startsWith('bot:');
       setProfileModalOpen(true);
       setProfileModalLoading(true);
       if (fallback) {
@@ -2077,7 +2054,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           id: profileId,
           displayName: fallback.displayName || 'Participant',
           role: fallback.role || 'viewer',
-          isRegistered: Boolean(fallback.isRegistered || isBotProfile),
+          isRegistered: Boolean(fallback.isRegistered),
           tagline: fallback.tagline || 'Superstar Broadcast Hub Participant',
           bio: fallback.bio || 'Active member in the room.',
           favoriteTopic: fallback.favoriteTopic || '#Podcasts',
@@ -2086,13 +2063,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           createdAt: fallback.createdAt || new Date().toISOString(),
           activeChannelId: fallback.activeChannelId,
           activeChannelName: fallback.activeChannelName,
-          isBot: isBotProfile || fallback.isBot,
-          botRole: fallback.botRole,
         });
       }
       try {
         const [dbProfile, apiRes] = await Promise.all([
-          isBotProfile ? Promise.resolve(null) : fetchPublicProfileFromFirestore(profileId).catch(() => null),
+          fetchPublicProfileFromFirestore(profileId).catch(() => null),
           fetch(`/api/users/${encodeURIComponent(profileId)}/profile`, {
             credentials: 'include',
           })
@@ -3175,36 +3150,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [hasCreatorProfile, openAuthModal, activePlayingAudioUrl, notify]
   );
 
-  const triggerAudioCueOnChannel = useCallback(
-    (cueId: string, channelId?: string): boolean => {
-      const preset = getAudioCuePreset(cueId);
-      if (!preset) return false;
-      if (!hasCreatorProfile) {
-        openAuthModal(
-          'login',
-          'Sign in with a creator profile to merge audio cues into the main stream feed.'
-        );
-        return false;
-      }
-      if (!socketRef.current?.connected) {
-        notify('Connecting to live studio server — please try again in a moment.', 'error');
-        return false;
-      }
-      const targetChannelId = channelId || activeChannelIdRef.current || 'main-stage';
-      socketRef.current.emit('channel:trigger-stinger', {
-        channelId: targetChannelId,
-        cueId: preset.id,
-      });
-      // Ensure the sender immediately hears the cue locally even if stage is muted
-      if (stageMutedRef.current) {
-        playAudioCue(preset.id, Math.max(30, podcastVolume));
-      }
-      notify(`Merged "${preset.label}" into Main Channel feed.`, 'success');
-      return true;
-    },
-    [hasCreatorProfile, openAuthModal, notify, podcastVolume]
-  );
-
   const value = useMemo<StudioContextValue>(
     () => ({
       viewMode,
@@ -3377,8 +3322,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cuePodcastToChannel,
       cueAudioToChannel,
       clearCuedAudioFromChannel,
-      lastFiredStinger,
-      triggerAudioCueOnChannel,
       addPodcastModalOpen,
       setAddPodcastModalOpen,
       toasts,
@@ -3540,8 +3483,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cuePodcastToChannel,
       cueAudioToChannel,
       clearCuedAudioFromChannel,
-      lastFiredStinger,
-      triggerAudioCueOnChannel,
       addPodcastModalOpen,
       toasts,
       notify,
